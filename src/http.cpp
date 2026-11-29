@@ -57,9 +57,9 @@ HTTP::HTTPREQUEST HTTP::ParseHttpRequest(std::string _pRequest)
 
 	std::istringstream requestLineStream (requestLine);
 	requestLineStream.imbue(std::locale::classic());
-	std::string extraToken;
+	// The line cannot end in whitespace, so unread input means an extra token.
 	if (!(requestLineStream >> request.method >> request.uri >> request.protocol) ||
-		(requestLineStream >> extraToken)) {
+		!requestLineStream.eof()) {
 		request.protocol.clear();
 		return request;
 	}
