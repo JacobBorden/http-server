@@ -1,6 +1,5 @@
 #include "http.h"
 #include <algorithm>
-#include <locale>
 
 namespace {
 bool IsHttpVersion(const std::string& version)
@@ -55,11 +54,21 @@ HTTP::HTTPREQUEST HTTP::ParseHttpRequest(std::string _pRequest)
 		return request;
 	}
 
-	std::istringstream requestLineStream (requestLine);
-	requestLineStream.imbue(std::locale::classic());
-	// The line cannot end in whitespace, so unread input means an extra token.
-	if (!(requestLineStream >> request.method >> request.uri >> request.protocol) ||
-		!requestLineStream.eof()) {
+	const char* separators = " \t";
+	std::size_t position = 0;
+	const auto readField = [&](std::string& field) {
+		const auto start = requestLine.find_first_not_of(separators, position);
+		if (start == std::string::npos)
+			return false;
+
+		position = requestLine.find_first_of(separators, start);
+		const auto end = position == std::string::npos ? requestLine.size() : position;
+		field.assign(requestLine, start, end - start);
+		return true;
+	};
+
+	if (!readField(request.method) || !readField(request.uri) ||
+		!readField(request.protocol) || position != std::string::npos) {
 		request.protocol.clear();
 		return request;
 	}
