@@ -9,6 +9,7 @@ FetchContent_Declare(SERVER
   GIT_TAG 928837c83c3a72d8102ee8f3ffd0703a0cd44018)
 FetchContent_MakeAvailable(SERVER)
 add_library(http_server src/http.cpp)
+target_compile_features(http_server PRIVATE cxx_std_17)
 target_include_directories(http_server PUBLIC src "${server_SOURCE_DIR}/src/server")
 target_link_libraries(http_server PUBLIC SERVER Threads::Threads)
 add_executable(server.exe src/main.cpp)
