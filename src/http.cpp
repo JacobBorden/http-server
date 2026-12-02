@@ -1,5 +1,6 @@
 #include "http.h"
 #include <algorithm>
+#include <string_view>
 
 namespace {
 bool IsHttpVersion(const std::string& version)
@@ -36,12 +37,13 @@ std::string trim(const std::string& str)
 HTTP::HTTPREQUEST HTTP::ParseHttpRequest(std::string _pRequest)
 {
 	HTTPREQUEST request;
-	std::istringstream requestStream(_pRequest);
-	std::string requestLine;
-	if (!std::getline(requestStream, requestLine, '\n') || requestStream.eof())
+	const auto lineEnd = _pRequest.find('\n');
+	if (lineEnd == std::string::npos)
 		return request;
+
+	std::string_view requestLine(_pRequest.data(), lineEnd);
 	if (!requestLine.empty() && requestLine.back() == '\r')
-		requestLine.pop_back();
+		requestLine.remove_suffix(1);
 
 	if (requestLine.empty() || requestLine.front() == ' ' || requestLine.front() == '\t' ||
 		requestLine.back() == ' ' || requestLine.back() == '\t') {
@@ -63,7 +65,7 @@ HTTP::HTTPREQUEST HTTP::ParseHttpRequest(std::string _pRequest)
 
 		position = requestLine.find_first_of(separators, start);
 		const auto end = position == std::string::npos ? requestLine.size() : position;
-		field.assign(requestLine, start, end - start);
+		field.assign(requestLine.substr(start, end - start));
 		return true;
 	};
 
@@ -77,6 +79,8 @@ HTTP::HTTPREQUEST HTTP::ParseHttpRequest(std::string _pRequest)
 		request.protocol.clear();
 		return request;
 	}
+	std::istringstream requestStream(_pRequest);
+	requestStream.seekg(static_cast<std::streamoff>(lineEnd + 1));
 	std::string line;
 	while(std::getline(requestStream, line, '\n') && line != "\r")
 	{

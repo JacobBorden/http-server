@@ -125,8 +125,10 @@ TEST(HTTPServerTests, RequestLineRequiresLineFeed) {
     }
 
     for (const std::string& ending : {"\n", "\r\n"}) {
-        const auto request = HTTP::ParseHttpRequest(line + ending + "\r\n");
+        const auto request = HTTP::ParseHttpRequest(line + ending + "Host: example.test\r\n\r\nhello");
         EXPECT_EQ(request.protocol, "HTTP/1.1");
+        EXPECT_EQ(request.headers.at("Host"), "example.test");
+        EXPECT_EQ(request.body, "hello");
         EXPECT_EQ(HTTP::GenerateResponse(request).find("HTTP/1.1 200 OK\r\n"), 0u);
     }
 }
