@@ -17,21 +17,21 @@ bool IsHttpTokenCharacter(unsigned char c)
 		(c >= '0' && c <= '9') ||
 		punctuation.find(c) != std::string::npos;
 }
-std::string TrimFrom(const std::string& str, std::size_t offset)
+std::string TrimWhitespace(std::string_view str)
 {
 	const char* whitespace = " \t\r";
-	const auto start = str.find_first_not_of(whitespace, offset);
-	if (start == std::string::npos)
+	const auto start = str.find_first_not_of(whitespace);
+	if (start == std::string_view::npos)
 		return "";
 
 	const auto end = str.find_last_not_of(whitespace);
-	return str.substr(start, end - start + 1);
+	return std::string(str.substr(start, end - start + 1));
 }
 }
 
 std::string trim(const std::string& str)
 {
-	return TrimFrom(str, 0);
+	return TrimWhitespace(str);
 }
 
 HTTP::HTTPREQUEST HTTP::ParseHttpRequest(std::string _pRequest)
@@ -79,13 +79,20 @@ HTTP::HTTPREQUEST HTTP::ParseHttpRequest(std::string _pRequest)
 		request.protocol.clear();
 		return request;
 	}
-	std::istringstream requestStream(_pRequest);
-	requestStream.seekg(static_cast<std::streamoff>(lineEnd + 1));
-	std::string line;
-	while(std::getline(requestStream, line, '\n') && line != "\r")
+	auto remaining = std::string_view(_pRequest).substr(lineEnd + 1);
+	for (;;)
 	{
+		const auto headerEnd = remaining.find('\n');
+		const auto line = remaining.substr(0, headerEnd);
+		remaining.remove_prefix(line.size());
+		if (!remaining.empty()) {
+			remaining.remove_prefix(1);
+			if (line == "\r")
+				break;
+		}
+
 		const auto colon = line.find(':');
-		if (colon == std::string::npos || colon == 0 ||
+		if (colon == std::string_view::npos || colon == 0 ||
 			!std::all_of(line.begin(), line.begin() + colon, IsHttpTokenCharacter)) {
 			request.protocol.clear();
 			return request;
@@ -98,20 +105,19 @@ HTTP::HTTPREQUEST HTTP::ParseHttpRequest(std::string _pRequest)
 			request.protocol.clear();
 			return request;
 		}
-		request.headers[line.substr(0, colon)] = TrimFrom(line, valueStart);
-
+		request.headers[std::string(line.substr(0, colon))] = TrimWhitespace(line.substr(valueStart));
 	}
 
-	// A complete header section ends with an empty CRLF line.
-	if (!requestStream || requestStream.eof()) {
-		request.protocol.clear();
-		return request;
-	}
-
-	while(std::getline(requestStream, line, '\n'))
+	// Preserve the legacy body format by joining the lines and skipping bare CR lines.
+	while (!remaining.empty())
 	{
-		if(line !="\r")
-			request.body +=line;
+		const auto bodyEnd = remaining.find('\n');
+		const auto line = remaining.substr(0, bodyEnd);
+		if (line != "\r")
+			request.body.append(line);
+		if (bodyEnd == std::string_view::npos)
+			break;
+		remaining.remove_prefix(bodyEnd + 1);
 	}
 	return request;
 }

@@ -68,6 +68,21 @@ TEST(HTTPServerTests, ParseHttpRequest) {
 }
 
 // Test case for generating an HTTP response
+TEST(HTTPServerTests, PreservesLegacyMultilineBodyOutput) {
+    std::string input = "POST /example HTTP/1.1\r\n"
+                        "X-Example: first\n"
+                        "X-Example: final\r\n"
+                        "\r\n"
+                        "first\r\n\r\n";
+    input.append("last\0byte", 9);
+
+    const auto request = HTTP::ParseHttpRequest(input);
+
+    EXPECT_EQ(request.protocol, "HTTP/1.1");
+    EXPECT_EQ(request.headers.at("X-Example"), "final");
+    EXPECT_EQ(request.body, std::string("first\rlast\0byte", 15));
+}
+
 TEST(HTTPServerTests, GenerateResponse) {
     HTTP::HTTPREQUEST request;
     request.method = "GET";
