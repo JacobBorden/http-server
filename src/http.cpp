@@ -1,52 +1,132 @@
 #include "http.h"
+#include <algorithm>
+#include <string_view>
+
+namespace {
+bool IsHttpVersion(const std::string& version)
+{
+	return version.size() == 8 && version.compare(0, 5, "HTTP/") == 0 &&
+		version[5] >= '0' && version[5] <= '9' && version[6] == '.' &&
+		version[7] >= '0' && version[7] <= '9';
+}
+
+bool IsHttpTokenCharacter(unsigned char c)
+{
+	static const std::string punctuation = "!#$%&'*+-.^_`|~";
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+		(c >= '0' && c <= '9') ||
+		punctuation.find(c) != std::string::npos;
+}
+std::string TrimWhitespace(std::string_view str)
+{
+	const char* whitespace = " \t\r";
+	const auto start = str.find_first_not_of(whitespace);
+	if (start == std::string_view::npos)
+		return "";
+
+	const auto end = str.find_last_not_of(whitespace);
+	return std::string(str.substr(start, end - start + 1));
+}
+}
 
 std::string trim(const std::string& str)
 {
-	const std::string whitespace = " \r";
-	size_t start = str.find_first_not_of(whitespace);
-	size_t end = str.find_last_not_of(whitespace);
-
-	if (start == std::string::npos) // No non-whitespace characters found
-		return "";
-
-	return str.substr(start, end - start + 1);
+	return TrimWhitespace(str);
 }
-
 
 HTTP::HTTPREQUEST HTTP::ParseHttpRequest(std::string _pRequest)
 {
 	HTTPREQUEST request;
-	std::istringstream requestStream(_pRequest);
-	std::string requestLine;
-	std::getline(requestStream, requestLine);
-	std::istringstream requestLineStream (requestLine);
-	requestLineStream >> request.method >> request.uri >> request.protocol;
-	std::string line;
-	while(std::getline(requestStream, line) && line != "\r")
-	{
-		std::istringstream lineStream(line);
-		std::string headerName;
-		std::string headerValue;
-		lineStream >> headerName;
-		if(headerName.substr(headerName.size()-1) == ":")
-		{
-			headerName = headerName.substr(0, headerName.size()-1);
-			std::getline(lineStream, headerValue);
-			request.headers[headerName] = trim(headerValue);
-		}
+	const auto lineEnd = _pRequest.find('\n');
+	if (lineEnd == std::string::npos)
+		return request;
 
+	std::string_view requestLine(_pRequest.data(), lineEnd);
+	if (!requestLine.empty() && requestLine.back() == '\r')
+		requestLine.remove_suffix(1);
+
+	if (requestLine.empty() || requestLine.front() == ' ' || requestLine.front() == '\t' ||
+		requestLine.back() == ' ' || requestLine.back() == '\t') {
+		return request;
 	}
 
-	while(std::getline(requestStream,line))
+	if (std::any_of(requestLine.begin(), requestLine.end(), [](unsigned char c) {
+		return (c < 0x20 && c != '\t') || c == 0x7f;
+	})) {
+		return request;
+	}
+
+	const char* separators = " \t";
+	std::size_t position = 0;
+	const auto readField = [&](std::string& field) {
+		const auto start = requestLine.find_first_not_of(separators, position);
+		if (start == std::string::npos)
+			return false;
+
+		position = requestLine.find_first_of(separators, start);
+		const auto end = position == std::string::npos ? requestLine.size() : position;
+		field.assign(requestLine.substr(start, end - start));
+		return true;
+	};
+
+	if (!readField(request.method) || !readField(request.uri) ||
+		!readField(request.protocol) || position != std::string::npos) {
+		request.protocol.clear();
+		return request;
+	}
+	if (!std::all_of(request.method.begin(), request.method.end(), IsHttpTokenCharacter) ||
+		!IsHttpVersion(request.protocol)) {
+		request.protocol.clear();
+		return request;
+	}
+	auto remaining = std::string_view(_pRequest).substr(lineEnd + 1);
+	for (;;)
 	{
-		if(line !="\r")
-			request.body +=line;
+		const auto headerEnd = remaining.find('\n');
+		const auto line = remaining.substr(0, headerEnd);
+		remaining.remove_prefix(line.size());
+		if (!remaining.empty()) {
+			remaining.remove_prefix(1);
+			if (line == "\r")
+				break;
+		}
+
+		const auto colon = line.find(':');
+		if (colon == std::string_view::npos || colon == 0 ||
+			!std::all_of(line.begin(), line.begin() + colon, IsHttpTokenCharacter)) {
+			request.protocol.clear();
+			return request;
+		}
+		const auto valueStart = colon + 1;
+		const auto valueEnd = line.back() == '\r' ? line.end() - 1 : line.end();
+		if (std::any_of(line.begin() + valueStart, valueEnd, [](unsigned char c) {
+			return (c < 0x20 && c != '\t') || c == 0x7f;
+		})) {
+			request.protocol.clear();
+			return request;
+		}
+		request.headers[std::string(line.substr(0, colon))] = TrimWhitespace(line.substr(valueStart));
+	}
+
+	// Preserve the legacy body format by joining the lines and skipping bare CR lines.
+	while (!remaining.empty())
+	{
+		const auto bodyEnd = remaining.find('\n');
+		const auto line = remaining.substr(0, bodyEnd);
+		if (line != "\r")
+			request.body.append(line);
+		if (bodyEnd == std::string_view::npos)
+			break;
+		remaining.remove_prefix(bodyEnd + 1);
 	}
 	return request;
 }
 
 std::string HTTP::GenerateResponse(HTTP::HTTPREQUEST _pRequest)
 {
+	if (_pRequest.method.empty() || _pRequest.uri.empty() || _pRequest.protocol.empty())
+		return GenerateErrorResponse("400 Bad Request", 400);
+
 	if (_pRequest.method == "GET")
 		return HandleGetRequest(_pRequest);
 	else if(_pRequest.method == "POST")
@@ -95,7 +175,7 @@ std::string HTTP::HandleGetRequest(HTTP::HTTPREQUEST _pRequest)
 	httpResponse.statusCodeNumber = 200;
 	httpResponse.reasonPhrase = statusCode.at(httpResponse.statusCodeNumber);
 	httpResponse.contentType = GetMimeType(filePath);
-	httpResponse.body = buffer;
+	httpResponse.body.assign(buffer, static_cast<size_t>(fileSize));
 	responseStream << httpResponse.protocol <<" " <<httpResponse.statusCodeNumber<<" "<<httpResponse.reasonPhrase<<"\r\n";
 	responseStream<<"Content-Type: "<<httpResponse.contentType<<"\r\n";
 	responseStream<<"Content-Length: "<< fileSize<<"\r\n";
