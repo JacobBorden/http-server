@@ -3,19 +3,19 @@
 #include <string_view>
 
 namespace {
-bool IsHttpVersion(const std::string& version)
+bool IsHttpVersion(std::string_view version)
 {
-	return version.size() == 8 && version.compare(0, 5, "HTTP/") == 0 &&
+	return version.size() == 8 && version.starts_with("HTTP/") &&
 		version[5] >= '0' && version[5] <= '9' && version[6] == '.' &&
 		version[7] >= '0' && version[7] <= '9';
 }
 
 bool IsHttpTokenCharacter(unsigned char c)
 {
-	static const std::string punctuation = "!#$%&'*+-.^_`|~";
+	constexpr std::string_view punctuation = "!#$%&'*+-.^_`|~";
 	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
 		(c >= '0' && c <= '9') ||
-		punctuation.find(c) != std::string::npos;
+		punctuation.find(c) != std::string_view::npos;
 }
 std::string TrimWhitespace(std::string_view str)
 {
