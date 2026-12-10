@@ -105,7 +105,7 @@ HTTP::HTTPREQUEST HTTP::ParseHttpRequest(std::string _pRequest)
 			request.protocol.clear();
 			return request;
 		}
-		request.headers[std::string(line.substr(0, colon))] = TrimWhitespace(line.substr(valueStart));
+		request.headers.insert_or_assign(std::string(line.substr(0, colon)), TrimWhitespace(line.substr(valueStart)));
 	}
 
 	// Preserve the legacy body format by joining the lines and skipping bare CR lines.
