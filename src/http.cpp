@@ -17,7 +17,7 @@ bool IsHttpTokenCharacter(unsigned char c)
 		(c >= '0' && c <= '9') ||
 		punctuation.find(c) != std::string_view::npos;
 }
-std::string TrimWhitespace(std::string_view str)
+std::string_view TrimWhitespace(std::string_view str)
 {
 	const char* whitespace = " \t\r";
 	const auto start = str.find_first_not_of(whitespace);
@@ -25,13 +25,13 @@ std::string TrimWhitespace(std::string_view str)
 		return "";
 
 	const auto end = str.find_last_not_of(whitespace);
-	return std::string(str.substr(start, end - start + 1));
+	return str.substr(start, end - start + 1);
 }
 }
 
 std::string trim(const std::string& str)
 {
-	return TrimWhitespace(str);
+	return std::string(TrimWhitespace(str));
 }
 
 HTTP::HTTPREQUEST HTTP::ParseHttpRequest(std::string _pRequest)
