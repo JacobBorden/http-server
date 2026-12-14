@@ -5,14 +5,16 @@ Start from current origin/master in an isolated branch or worktree. Preserve unr
 ## Validation
 
 ```sh
-cmake -S . -B build -G Ninja -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Debug
+cmake -S . -B build -G Ninja -DBUILD_TESTING=ON -DHTTP_SERVER_VERIFY_NETWORKING_PIN=ON -DCMAKE_BUILD_TYPE=Debug
 cmake --build build --parallel 2
 ctest --test-dir build --output-on-failure --no-tests=error
 ```
 
 Repeat in a separate Release build directory. CMake fetches external dependencies when needed; no manual dependency checkout is required. GitHub CMake checks run for master pushes, PRs, and manual dispatch. A zero-test run is a failure. Do not run demo executables against public services as a build check.
 
-Fresh CMake fetches pinned Google Test and NetworkingLibrary revisions into the build tree. CTest discovers four tests covering request parsing, response generation, traversal protection, and binary response length. Response bodies now use the exact file length, preserving embedded null bytes and avoiding reads beyond the allocated buffer.
+Fresh CMake fetches pinned Google Test and NetworkingLibrary revisions into the build tree. With the verification option enabled, configure prints the NetworkingLibrary Git HEAD and fails if it cannot read the revision or the revision differs from the pin. Use a fresh build directory without source overrides to reproduce CI. The check compares commits only. It does not inspect local modifications or test transport behavior. The option defaults to OFF so local builds can still use source archives.
+
+CTest covers request parsing, response generation, traversal protection, and binary response length. Response bodies now use the exact file length, preserving embedded null bytes and avoiding reads beyond the allocated buffer.
 
 ## Scheduled maintenance
 

@@ -4,10 +4,30 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 include(FetchContent)
 include(CTest)
 find_package(Threads REQUIRED)
+set(HTTP_SERVER_NETWORKING_REVISION 928837c83c3a72d8102ee8f3ffd0703a0cd44018)
 FetchContent_Declare(SERVER
   GIT_REPOSITORY https://github.com/JacobBorden/NetworkingLibrary.git
-  GIT_TAG 928837c83c3a72d8102ee8f3ffd0703a0cd44018)
+  GIT_TAG "${HTTP_SERVER_NETWORKING_REVISION}")
 FetchContent_MakeAvailable(SERVER)
+
+option(HTTP_SERVER_VERIFY_NETWORKING_PIN "Check the NetworkingLibrary Git revision during configuration" OFF)
+if(HTTP_SERVER_VERIFY_NETWORKING_PIN)
+  find_package(Git REQUIRED)
+  if(NOT EXISTS "${server_SOURCE_DIR}/.git")
+    message(FATAL_ERROR "NetworkingLibrary pin verification requires a Git checkout")
+  endif()
+  execute_process(
+    COMMAND "${GIT_EXECUTABLE}" rev-parse --verify HEAD
+    WORKING_DIRECTORY "${server_SOURCE_DIR}"
+    RESULT_VARIABLE git_result
+    OUTPUT_VARIABLE networking_head
+    OUTPUT_STRIP_TRAILING_WHITESPACE)
+  if(NOT git_result STREQUAL "0" OR NOT networking_head STREQUAL HTTP_SERVER_NETWORKING_REVISION)
+    message(FATAL_ERROR "Expected NetworkingLibrary ${HTTP_SERVER_NETWORKING_REVISION}, got '${networking_head}'")
+  endif()
+  message(STATUS "Verified NetworkingLibrary revision: ${networking_head}")
+endif()
+
 add_library(http_server src/http.cpp)
 target_compile_features(http_server PRIVATE cxx_std_20)
 target_include_directories(http_server PUBLIC src "${server_SOURCE_DIR}/src/server")

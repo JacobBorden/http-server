@@ -23,7 +23,11 @@ jobs:
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y ninja-build libssl-dev valgrind
       - name: Configure
-        run: cmake -S . -B build -G Ninja -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+        run: >-
+          cmake -S . -B build -G Ninja
+          -DBUILD_TESTING=ON
+          -DHTTP_SERVER_VERIFY_NETWORKING_PIN=ON
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
       - name: Build
         run: cmake --build build --parallel 2
       - name: Test (zero tests is a failure)
