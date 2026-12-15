@@ -1,6 +1,7 @@
 #include "http.h"
 #include <algorithm>
 #include <string_view>
+#include <utility>
 
 namespace {
 bool IsHttpVersion(std::string_view version)
@@ -130,7 +131,7 @@ std::string HTTP::GenerateResponse(HTTP::HTTPREQUEST _pRequest)
 	if (_pRequest.method == "GET")
 		return HandleGetRequest(_pRequest);
 	else if(_pRequest.method == "POST")
-		return HandlePostRequest(_pRequest);
+		return HandlePostRequest(std::move(_pRequest));
 	else if(_pRequest.method == "PUT")
 		return HandlePutRequest(_pRequest);
 	else if( _pRequest.method == "DELETE")
@@ -188,24 +189,19 @@ std::string HTTP::HandleGetRequest(HTTP::HTTPREQUEST _pRequest)
 
 std::string HTTP::HandlePostRequest(HTTP::HTTPREQUEST _pRequest)
 {
-
-	//Process the data
-
 	HTTP::HTTPRESPONSE httpResponse;
 	std::ostringstream responseStream;
 	httpResponse.protocol = _pRequest.protocol;
 	httpResponse.statusCodeNumber = 200;
 	httpResponse.reasonPhrase = statusCode.at(httpResponse.statusCodeNumber);
 	httpResponse.contentType = "text/html";
-	httpResponse.body = _pRequest.body;
+	httpResponse.body = std::move(_pRequest.body);
 	responseStream << httpResponse.protocol <<" " <<httpResponse.statusCodeNumber<<" "<<httpResponse.reasonPhrase<<"\r\n";
 	responseStream<<"Content-Type: "<<httpResponse.contentType<<"\r\n";
 	responseStream<<"Content-Length: "<< httpResponse.body.size()<<"\r\n";
 	responseStream<<"\r\n";
 	responseStream<<httpResponse.body;
-	std::string response = responseStream.str();
-	return response;
-
+	return std::move(responseStream).str();
 }
 
 std::string HTTP::HandlePutRequest(HTTP::HTTPREQUEST _pRequest)

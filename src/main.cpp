@@ -20,7 +20,7 @@ void HandleClientConnection(Networking::ClientConnection _pClient)
 				" - Request: " + httpRequest.method + " " + httpRequest.uri +
 				" - HTTP version: " +httpRequest.protocol);
 		// Send a response to the client
-		std::string response = HTTP::GenerateResponse(httpRequest);
+		std::string response = HTTP::GenerateResponse(std::move(httpRequest));
 		server.Send(&response[0], _pClient);
 		server.DisconnectClient(_pClient);
 	

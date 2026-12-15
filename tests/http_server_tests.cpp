@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include <locale>
+#include <utility>
 #include "http.h"
 #include "server.h"
 
@@ -81,6 +82,22 @@ TEST(HTTPServerTests, PreservesLegacyMultilineBodyOutput) {
     EXPECT_EQ(request.protocol, "HTTP/1.1");
     EXPECT_EQ(request.headers.at("X-Example"), "final");
     EXPECT_EQ(request.body, std::string("first\rlast\0byte", 15));
+}
+
+TEST(HTTPServerTests, PostEchoPreservesLargeParsedBodyAndCallerOwnership) {
+    std::string body(128 * 1024, 'x');
+    body[body.size() / 2] = '\0';
+    body.back() = 'z';
+    const std::string length = "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    auto request = HTTP::ParseHttpRequest(
+        "POST /example HTTP/1.1\r\n" + length + "\r\n" + body);
+    ASSERT_EQ(request.body, body);
+
+    const std::string expected =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n" + length + "\r\n" + body;
+    EXPECT_EQ(HTTP::GenerateResponse(request), expected);
+    EXPECT_EQ(request.body, body);
+    EXPECT_EQ(HTTP::GenerateResponse(std::move(request)), expected);
 }
 
 TEST(HTTPServerTests, GenerateResponse) {
