@@ -109,6 +109,8 @@ HTTP::HTTPREQUEST HTTP::ParseHttpRequest(std::string _pRequest)
 		request.headers.insert_or_assign(std::string(line.substr(0, colon)), TrimWhitespace(line.substr(valueStart)));
 	}
 
+	// Folding can only shorten the received body, regardless of Content-Length.
+	request.body.reserve(remaining.size());
 	// Preserve the legacy body format by joining the lines and skipping bare CR lines.
 	while (!remaining.empty())
 	{

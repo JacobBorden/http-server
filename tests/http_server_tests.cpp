@@ -100,6 +100,26 @@ TEST(HTTPServerTests, PostEchoPreservesLargeParsedBodyAndCallerOwnership) {
     EXPECT_EQ(HTTP::GenerateResponse(std::move(request)), expected);
 }
 
+TEST(HTTPServerTests, LargeMultilinePostEchoUsesFoldedLength) {
+    const std::string line(1024, 'x');
+    std::string body;
+    std::string folded;
+    for (int i = 0; i < 128; ++i) {
+        body += line + "\r\n\r\n\n";
+        folded += line + "\r";
+    }
+    body.append("a\0z", 3);
+    folded.append("a\0z", 3);
+
+    auto request = HTTP::ParseHttpRequest(
+        "POST /example HTTP/1.1\r\nContent-Length: " + std::to_string(body.size()) +
+        "\r\n\r\n" + body);
+    ASSERT_EQ(request.body, folded);
+    EXPECT_EQ(HTTP::GenerateResponse(std::move(request)),
+              "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: " +
+              std::to_string(folded.size()) + "\r\n\r\n" + folded);
+}
+
 TEST(HTTPServerTests, GenerateResponse) {
     HTTP::HTTPREQUEST request;
     request.method = "GET";
