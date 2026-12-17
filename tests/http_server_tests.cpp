@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include <locale>
+#include <sstream>
 #include <utility>
 #include "http.h"
 #include "server.h"
@@ -19,19 +20,53 @@ protected:
     }
 };
 
-class HttpRequestLocaleTest : public testing::Test {
+template <typename Facet>
+class HttpLocaleTest : public testing::Test {
 protected:
-    HttpRequestLocaleTest()
+    HttpLocaleTest()
         : previousLocale(std::locale::global(std::locale(std::locale::classic(),
-                                                        new RemappedNewline))) {}
+                                                        new Facet))) {}
 
-    ~HttpRequestLocaleTest() override {
+    ~HttpLocaleTest() override {
         std::locale::global(previousLocale);
     }
 
 private:
     const std::locale previousLocale;
 };
+
+class GroupedDigits : public std::numpunct<char> {
+protected:
+    char do_thousands_sep() const override { return ','; }
+    std::string do_grouping() const override { return "\1"; }
+};
+
+using HttpRequestLocaleTest = HttpLocaleTest<RemappedNewline>;
+using HttpResponseLocaleTest = HttpLocaleTest<GroupedDigits>;
+}
+
+TEST_F(HttpResponseLocaleTest, WritesUngroupedStatusAndLength) {
+    std::ostringstream probe;
+    probe << 200;
+    ASSERT_EQ(probe.str(), "2,0,0");
+
+    std::string body(1234, 'x');
+    body[42] = '\0';
+    EXPECT_EQ(HTTP::GenerateResponse(HTTP::ParseHttpRequest(
+                  "POST / HTTP/1.1\r\nContent-Length: 1234\r\n\r\n" + body)),
+              "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 1234\r\n\r\n" + body);
+    EXPECT_EQ(HTTP::GenerateResponse(HTTP::ParseHttpRequest("GET /binary.txt HTTP/1.1\r\n\r\n")),
+              "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 3\r\n\r\n" +
+                  std::string("a\0b", 3));
+    for (const std::string method : {"PUT", "DELETE"}) {
+        EXPECT_EQ(HTTP::GenerateResponse(HTTP::ParseHttpRequest(method + " / HTTP/1.1\r\n\r\n")),
+                  "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 36\r\n\r\n"
+                  "<H1>Data Processed Successfully</H1>") << method;
+    }
+    EXPECT_EQ(HTTP::GenerateResponse(HTTP::ParseHttpRequest("GET /\r\n\r\n")),
+              "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\nContent-Length: 15\r\n\r\n"
+              "400 Bad Request");
+    EXPECT_EQ(std::locale(), probe.getloc());
 }
 
 TEST_F(HttpRequestLocaleTest, UsesLiteralLineDelimiters) {

@@ -1,9 +1,18 @@
 #include "http.h"
 #include <algorithm>
+#include <locale>
 #include <string_view>
 #include <utility>
 
 namespace {
+std::ostringstream MakeResponseStream()
+{
+	// HTTP status codes and byte counts must never use locale-specific grouping.
+	std::ostringstream stream;
+	stream.imbue(std::locale::classic());
+	return stream;
+}
+
 bool IsHttpVersion(std::string_view version)
 {
 	return version.size() == 8 && version.starts_with("HTTP/") &&
@@ -172,7 +181,7 @@ std::string HTTP::HandleGetRequest(HTTP::HTTPREQUEST _pRequest)
 	file.read(buffer, fileSize);
 
 	//Create the response
-	std::ostringstream responseStream;
+	auto responseStream = MakeResponseStream();
 	HTTP::HTTPRESPONSE httpResponse;
 	httpResponse.protocol = _pRequest.protocol;
 	httpResponse.statusCodeNumber = 200;
@@ -192,7 +201,7 @@ std::string HTTP::HandleGetRequest(HTTP::HTTPREQUEST _pRequest)
 std::string HTTP::HandlePostRequest(HTTP::HTTPREQUEST _pRequest)
 {
 	HTTP::HTTPRESPONSE httpResponse;
-	std::ostringstream responseStream;
+	auto responseStream = MakeResponseStream();
 	httpResponse.protocol = _pRequest.protocol;
 	httpResponse.statusCodeNumber = 200;
 	httpResponse.reasonPhrase = statusCode.at(httpResponse.statusCodeNumber);
@@ -212,7 +221,7 @@ std::string HTTP::HandlePutRequest(HTTP::HTTPREQUEST _pRequest)
 	//Process the data
 
 	HTTP::HTTPRESPONSE httpResponse;
-	std::ostringstream responseStream;
+	auto responseStream = MakeResponseStream();
 	httpResponse.protocol = _pRequest.protocol;
 	httpResponse.statusCodeNumber = 200;
 	httpResponse.reasonPhrase = statusCode.at(httpResponse.statusCodeNumber);
@@ -234,7 +243,7 @@ std::string HTTP::HandleDeleteRequest(HTTP::HTTPREQUEST _pRequest)
 	//Process the data
 
 	HTTP::HTTPRESPONSE httpResponse;
-	std::ostringstream responseStream;
+	auto responseStream = MakeResponseStream();
 	httpResponse.protocol = _pRequest.protocol;
 	httpResponse.statusCodeNumber = 200;
 	httpResponse.reasonPhrase = statusCode.at(httpResponse.statusCodeNumber);
@@ -254,7 +263,7 @@ std::string HTTP::HandleDeleteRequest(HTTP::HTTPREQUEST _pRequest)
 std::string HTTP::GenerateErrorResponse(std::string _pErrorMessage, int _pErrorCode)
 {
 	HTTP::HTTPRESPONSE httpResponse;
-	std::ostringstream responseStream;
+	auto responseStream = MakeResponseStream();
 	httpResponse.protocol = "HTTP/1.1";
 	httpResponse.statusCodeNumber =_pErrorCode;
 	httpResponse.reasonPhrase = statusCode.at(httpResponse.statusCodeNumber);
