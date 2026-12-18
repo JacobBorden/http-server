@@ -401,8 +401,20 @@ TEST(HTTPServerTests, HeaderValueRejectsControlBytes) {
     }
 }
 
-// Add more test cases as needed
+TEST(HTTPServerTests, EmptyFileReturnsZeroLength) {
+    EXPECT_EQ(HTTP::GenerateResponse(HTTP::ParseHttpRequest("GET /empty.txt HTTP/1.1\r\n\r\n")),
+              "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+              "Content-Length: 0\r\n\r\n");
+}
 
+TEST(HTTPServerTests, MissingFileAndDirectoryReturnNotFound) {
+    for (const std::string path : {"/missing.txt", "/."}) {
+        SCOPED_TRACE(path);
+        EXPECT_EQ(HTTP::GenerateResponse(HTTP::ParseHttpRequest("GET " + path + " HTTP/1.1\r\n\r\n")),
+                  "HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\n"
+                  "Content-Length: 13\r\n\r\n404 Not Found");
+    }
+}
 
 TEST(HTTPServerTests, BinaryResponsePreservesLength) {
     HTTP::HTTPREQUEST request;

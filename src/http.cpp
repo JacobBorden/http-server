@@ -1,5 +1,6 @@
 #include "http.h"
 #include <algorithm>
+#include <filesystem>
 #include <locale>
 #include <string_view>
 #include <utility>
@@ -166,36 +167,37 @@ std::string HTTP::HandleGetRequest(HTTP::HTTPREQUEST _pRequest)
 		_pRequest.uri = "/index.html";
 	std::string filePath = "public" +_pRequest.uri;
 
-	// check if the file exists
+	std::error_code error;
+	if (!std::filesystem::is_regular_file(filePath, error))
+		return GenerateErrorResponse("404 Not Found", 404);
+
 	std::ifstream file(filePath, std::ios::binary);
-	if(!file.is_open())
-		return GenerateErrorResponse("404 Not Found",404);
+	if (!file)
+		return GenerateErrorResponse("404 Not Found", 404);
 
-	// Get the file size
-	file.seekg(0, std::ios::end);
-	int fileSize = file.tellg();
-	file.seekg(0, std::ios::beg);
-
-	//read file into a buffer
-	char* buffer = new char[fileSize];
-	file.read(buffer, fileSize);
-
-	//Create the response
-	auto responseStream = MakeResponseStream();
 	HTTP::HTTPRESPONSE httpResponse;
+	file.seekg(0, std::ios::end);
+	const std::streamoff fileSize = file.tellg();
+	if (fileSize < 0 || !std::in_range<std::streamsize>(fileSize) ||
+		std::cmp_greater(fileSize, httpResponse.body.max_size()))
+		return GenerateErrorResponse("500 Internal Server Error", 500);
+
+	httpResponse.body.resize(static_cast<std::size_t>(fileSize));
+	file.seekg(0, std::ios::beg);
+	if (!file.read(httpResponse.body.data(), static_cast<std::streamsize>(fileSize)))
+		return GenerateErrorResponse("500 Internal Server Error", 500);
+
+	auto responseStream = MakeResponseStream();
 	httpResponse.protocol = _pRequest.protocol;
 	httpResponse.statusCodeNumber = 200;
 	httpResponse.reasonPhrase = statusCode.at(httpResponse.statusCodeNumber);
 	httpResponse.contentType = GetMimeType(filePath);
-	httpResponse.body.assign(buffer, static_cast<size_t>(fileSize));
 	responseStream << httpResponse.protocol <<" " <<httpResponse.statusCodeNumber<<" "<<httpResponse.reasonPhrase<<"\r\n";
 	responseStream<<"Content-Type: "<<httpResponse.contentType<<"\r\n";
-	responseStream<<"Content-Length: "<< fileSize<<"\r\n";
+	responseStream<<"Content-Length: "<< httpResponse.body.size()<<"\r\n";
 	responseStream<<"\r\n";
 	responseStream<<httpResponse.body;
-	std::string response = responseStream.str();
-	delete []  buffer;
-	return response;
+	return std::move(responseStream).str();
 }
 
 std::string HTTP::HandlePostRequest(HTTP::HTTPREQUEST _pRequest)

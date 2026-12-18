@@ -1,3 +1,4 @@
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/public/empty.txt" "")
 add_executable(my_tests http_server_tests.cpp)
 target_link_libraries(my_tests PRIVATE http_server GTest::gtest_main)
 include(GoogleTest)
