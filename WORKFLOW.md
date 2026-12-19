@@ -16,6 +16,29 @@ Fresh CMake fetches pinned Google Test and NetworkingLibrary revisions into the 
 
 CTest covers request parsing, response generation, traversal protection, and binary response length. Response bodies now use the exact file length, preserving embedded null bytes and avoiding reads beyond the allocated buffer.
 
+## Linux transport comparison
+
+Use two fresh build directories per configuration on Linux with GCC, GNU ld and CMake 3.20 or newer. Repeat with `Release`.
+
+```sh
+for mode in legacy loopback; do
+  dir="build/Debug-$mode"
+  cmake -S . -B "$dir" -G Ninja -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Debug \
+    -DHTTP_SERVER_TRANSPORT_TEST="$mode" &&
+  cmake --build "$dir" --parallel 2 &&
+  ctest --test-dir "$dir" --output-on-failure --no-tests=error || exit 1
+done
+```
+
+Both modes require Git pin verification. An empty setting (the default) keeps the original dependency and skips the socket fixture. The `loopback` setting selects the candidate checkout for that build only. Only the test executable calls its new TCP API. The server executable still uses the legacy API.
+
+The test sends a three-byte POST body (`61 00 ff`) to an ephemeral IPv4 loopback port. It passes the received byte count to the HTTP parser, checks the complete echo in memory and compares the wire bytes through EOF. The peer half-closes first. The listener stops and the test repeats on the same port under one 15-second CTest timeout.
+
+- `legacy` at `928837c` must reproduce the known short send. Only `61` arrives despite a declared length of three. A passing characterization records this incompatibility.
+- `loopback` at `32535d7` must deliver all three bytes both times.
+
+This fixture bypasses the production connection handler and uses a known request size. Server-first close, cancellation of blocked operations, general HTTP framing and production migration require separate validation.
+
 ## Scheduled maintenance
 
 A Codex weekday maintenance automation checks current master and open PRs, prioritizes a failing check or a tested canonical PR, and handles at most one bounded repair per run. Existing unreleased work and clean user checkouts must be preserved. New work is committed and pushed on an isolated branch with a draft PR; existing PR repairs are revalidated on their new head. Review and merge remain separate decisions. Never bulk-close equivalent-looking PRs or deploy/release automatically.

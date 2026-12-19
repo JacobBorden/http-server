@@ -27,8 +27,15 @@ jobs:
           cmake -S . -B build -G Ninja
           -DBUILD_TESTING=ON
           -DHTTP_SERVER_VERIFY_NETWORKING_PIN=ON
+          -DHTTP_SERVER_TRANSPORT_TEST=legacy
           -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
       - name: Build
         run: cmake --build build --parallel 2
       - name: Test (zero tests is a failure)
         run: ctest --test-dir build --output-on-failure --no-tests=error
+      - name: Compare the pinned loopback candidate in a separate build
+        run: |
+          cmake -S . -B candidate -G Ninja -DBUILD_TESTING=ON \
+            -DHTTP_SERVER_TRANSPORT_TEST=loopback -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          cmake --build candidate --parallel 2
+          ctest --test-dir candidate --output-on-failure --no-tests=error
