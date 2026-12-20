@@ -32,12 +32,16 @@ done
 
 Both modes require Git pin verification. An empty setting (the default) keeps the original dependency and skips the socket fixture. The `loopback` setting selects the candidate checkout for that build only. Only the test executable calls its new TCP API. The server executable still uses the legacy API.
 
-The test sends a three-byte POST body (`61 00 ff`) to an ephemeral IPv4 loopback port. It passes the received byte count to the HTTP parser, checks the complete echo in memory and compares the wire bytes through EOF. The peer half-closes first. The listener stops and the test repeats on the same port under one 15-second CTest timeout.
+Each test sends a three-byte POST body (`61 00 ff`) to an ephemeral IPv4 loopback port. It passes the received byte count to the HTTP parser, checks the complete echo in memory and compares the wire bytes through EOF. The peer either half-closes immediately after sending or keeps its write side open until it reads EOF from the server. After closing the connection and listener, each test checks immediate reuse of the same port. CTest gives each close order its own 15-second timeout.
 
-- `legacy` at `928837c` must reproduce the known short send. Only `61` arrives despite a declared length of three. A passing characterization records this incompatibility.
-- `loopback` at `32535d7` must deliver all three bytes both times.
+| Linux transport | Peer closes first | Server closes first |
+| --- | --- | --- |
+| `legacy` at `928837c` | Both exchanges deliver only `61` despite a declared length of three. | Only `61` arrives. A direct bind on the same address must fail with `EADDRINUSE`. |
+| `loopback` at `e11d6c4` | Both exchanges deliver all three bytes. | Both exchanges deliver all three bytes. |
 
-This fixture bypasses the production connection handler and uses a known request size. Server-first close, cancellation of blocked operations, general HTTP framing and production migration require separate validation.
+The legacy checks characterize known failures. After a server-first close the test verifies that the legacy connection and listener descriptors are closed, then uses the same bind settings directly because the legacy constructor retries and can exit. This check establishes no recovery time. The candidate uses its own listener for both exchanges.
+
+This fixture bypasses the production connection handler and uses a known request size. Cancellation of blocked operations, general HTTP framing, installed-package use and production migration require separate validation.
 
 ## Scheduled maintenance
 

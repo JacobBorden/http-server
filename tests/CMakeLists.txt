@@ -15,7 +15,7 @@ if(NOT HTTP_SERVER_TRANSPORT_TEST STREQUAL "")
     # Legacy GetPort returns the requested port (zero), not the port assigned by Linux.
     target_link_options(transport_test PRIVATE "LINKER:--wrap=listen")
   endif()
-  set(test_name transport.${HTTP_SERVER_TRANSPORT_TEST}.binary_post_and_restart)
-  add_test(NAME "${test_name}" COMMAND transport_test)
-  set_tests_properties("${test_name}" PROPERTIES TIMEOUT 15)
+  gtest_discover_tests(transport_test
+    TEST_PREFIX "${HTTP_SERVER_TRANSPORT_TEST}."
+    PROPERTIES TIMEOUT 15)
 endif()

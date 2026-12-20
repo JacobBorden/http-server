@@ -28,18 +28,25 @@ extern "C" int __wrap_listen(int fd, int backlog) {
 #endif
 
 namespace {
-struct Peer {
+struct SocketFd {
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    Peer() = default;
-    Peer(const Peer&) = delete;
-    Peer& operator=(const Peer&) = delete;
-    ~Peer() {
+    SocketFd() = default;
+    SocketFd(const SocketFd&) = delete;
+    SocketFd& operator=(const SocketFd&) = delete;
+    ~SocketFd() {
         if (fd >= 0)
             ::close(fd);
     }
 };
 
 #ifndef TEST_LOOPBACK_TRANSPORT
+void expectClosed(int fd) {
+    const int result = ::fcntl(fd, F_GETFD);
+    const int error = errno;
+    EXPECT_EQ(result, -1);
+    EXPECT_EQ(error, EBADF);
+}
+
 struct LegacyListener {
     Networking::Server server;
     explicit LegacyListener(int port) : server(port, Networking::IPv4) {}
@@ -50,21 +57,36 @@ struct LegacyListener {
 };
 #endif
 
-TEST(Transport, BinaryPostAndSamePortRestart) {
+enum class CloseFirst { peer, server };
+
+void checkRestart(CloseFirst first) {
     const std::string body("a\0\xff", 3);
     const std::string request = "POST / HTTP/1.1\r\nContent-Length: 3\r\n\r\n" + body;
     const std::string expected =
         "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 3\r\n\r\n" + body;
 
-    int port = 0;
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     for (int pass = 0; pass < 2; ++pass) {
         SCOPED_TRACE(pass);
+        const int port = ntohs(address.sin_port);
 #ifdef TEST_LOOPBACK_TRANSPORT
         using namespace Networking::tcp;
         auto listener = Listener::listen(port);
-        ASSERT_EQ(listener.status, Status::complete);
+        ASSERT_EQ(listener.status, Status::complete) << listener.error.message();
         const int boundPort = listener.owner.port();
 #else
+        if (pass == 1 && first == CloseFirst::server) {
+            // Probe the legacy bind directly. Its constructor retries and can exit on failure.
+            SocketFd replacement;
+            ASSERT_GE(replacement.fd, 0);
+            const int result = ::bind(replacement.fd, reinterpret_cast<sockaddr*>(&address), sizeof(address));
+            const int error = errno;
+            ASSERT_EQ(result, -1);
+            EXPECT_EQ(error, EADDRINUSE);
+            return;
+        }
         listenerFd = -1;
         LegacyListener listener(port);
         auto& server = listener.server;
@@ -76,20 +98,20 @@ TEST(Transport, BinaryPostAndSamePortRestart) {
         const int boundPort = ntohs(bound.sin_port);
 #endif
         ASSERT_GT(boundPort, 0);
-        if (pass == 0)
-            port = boundPort;
-        ASSERT_EQ(boundPort, port);
+        if (pass == 0) {
+            address.sin_port = htons(boundPort);
+        } else {
+            ASSERT_EQ(boundPort, port);
+        }
 
-        Peer peer;
+        SocketFd peer;
         ASSERT_GE(peer.fd, 0);
-        sockaddr_in address{};
-        address.sin_family = AF_INET;
-        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        address.sin_port = htons(port);
         ASSERT_EQ(::connect(peer.fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
         ASSERT_EQ(::send(peer.fd, request.data(), request.size(), MSG_NOSIGNAL), request.size());
-        // Peer closes its write side first so the server can immediately reuse the port.
-        ASSERT_EQ(::shutdown(peer.fd, SHUT_WR), 0);
+        // In the server-first case the peer stays writable until it observes EOF.
+        if (first == CloseFirst::peer) {
+            ASSERT_EQ(::shutdown(peer.fd, SHUT_WR), 0);
+        }
 
 #ifdef TEST_LOOPBACK_TRANSPORT
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
@@ -113,6 +135,7 @@ TEST(Transport, BinaryPostAndSamePortRestart) {
         EXPECT_EQ(sent.status, Status::complete);
         EXPECT_EQ(sent.bytes, expected.size());
         client.owner.close();
+        EXPECT_FALSE(client.owner.is_open());
         listener.owner.close();
         EXPECT_FALSE(listener.owner.is_open());
         const auto& wire = expected;
@@ -121,12 +144,10 @@ TEST(Transport, BinaryPostAndSamePortRestart) {
         const auto wire = expected.substr(0, expected.find('\0'));
         EXPECT_EQ(server.Send(response.c_str(), client), wire.size());
         server.DisconnectClient(client);
+        expectClosed(client.clientSocket);
         server.Shutdown();
         EXPECT_FALSE(server.ServerIsRunning());
-        const int result = ::fcntl(listenerFd, F_GETFD);
-        const int error = errno;
-        EXPECT_EQ(result, -1);
-        EXPECT_EQ(error, EBADF);
+        expectClosed(listenerFd);
 #endif
         std::string actual;
         char buffer[128];
@@ -140,5 +161,13 @@ TEST(Transport, BinaryPostAndSamePortRestart) {
         }
         EXPECT_EQ(actual, wire);
     }
+}
+
+TEST(Transport, PeerFirstBinaryPostAndRestart) {
+    checkRestart(CloseFirst::peer);
+}
+
+TEST(Transport, ServerFirstBinaryPostAndRestart) {
+    checkRestart(CloseFirst::server);
 }
 } // namespace
