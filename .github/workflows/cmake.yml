@@ -39,3 +39,5 @@ jobs:
             -DHTTP_SERVER_TRANSPORT_TEST=loopback -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
           cmake --build candidate --parallel 2
           ctest --test-dir candidate --output-on-failure --no-tests=error
+      - name: Test the relocated loopback package
+        run: bash tests/check-installed-loopback.sh "${{ matrix.build_type }}" installed

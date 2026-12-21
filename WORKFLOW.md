@@ -18,9 +18,10 @@ CTest covers request parsing, response generation, traversal protection, and bin
 
 ## Linux transport comparison
 
-Use two fresh build directories per configuration on Linux with GCC, GNU ld and CMake 3.20 or newer. Repeat with `Release`.
+Use three fresh build directories per configuration on Linux with GCC, GNU ld and CMake 3.20 or newer. Repeat with `Release`.
 
 ```sh
+mkdir -p build
 for mode in legacy loopback; do
   dir="build/Debug-$mode"
   cmake -S . -B "$dir" -G Ninja -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Debug \
@@ -28,9 +29,12 @@ for mode in legacy loopback; do
   cmake --build "$dir" --parallel 2 &&
   ctest --test-dir "$dir" --output-on-failure --no-tests=error || exit 1
 done
+bash tests/check-installed-loopback.sh Debug build/Debug-installed
 ```
 
-Both modes require Git pin verification. An empty setting (the default) keeps the original dependency and skips the socket fixture. The `loopback` setting selects the candidate checkout for that build only. Only the test executable calls its new TCP API. The server executable still uses the legacy API.
+All three modes require Git pin verification. An empty setting (the default) keeps the original dependency and skips the socket fixture. The `loopback` setting selects the candidate checkout for that build only. Only the test executable calls its new TCP API. The server executable still uses the legacy API.
+
+The script fetches NetworkingLibrary `abe6aa075795c729a8dfa884dcaa58dfd1535029` by commit, verifies HEAD and installs its loopback package in a new directory. It moves the install to a path containing a space and moves the original producer tree away. The `installed` build finds `NetworkingLibrary::loopback` only under that prefix and links it to the same fixture. The HTTP server still builds against `928837c`. The package exports no revision metadata, so use the script for reproducible pin evidence. To roll back the comparison, rebuild the `loopback` source pin in a fresh directory.
 
 Each test sends a three-byte POST body (`61 00 ff`) to an ephemeral IPv4 loopback port. It passes the received byte count to the HTTP parser, checks the complete echo in memory and compares the wire bytes through EOF. The peer either half-closes immediately after sending or keeps its write side open until it reads EOF from the server. After closing the connection and listener, each test checks immediate reuse of the same port. CTest gives each close order its own 15-second timeout.
 
@@ -38,10 +42,11 @@ Each test sends a three-byte POST body (`61 00 ff`) to an ephemeral IPv4 loopbac
 | --- | --- | --- |
 | `legacy` at `928837c` | Both exchanges deliver only `61` despite a declared length of three. | Only `61` arrives. A direct bind on the same address must fail with `EADDRINUSE`. |
 | `loopback` at `e11d6c4` | Both exchanges deliver all three bytes. | Both exchanges deliver all three bytes. |
+| `installed` from `abe6aa0` | Both exchanges deliver all three bytes. | Both exchanges deliver all three bytes. |
 
 The legacy checks characterize known failures. After a server-first close the test verifies that the legacy connection and listener descriptors are closed, then uses the same bind settings directly because the legacy constructor retries and can exit. This check establishes no recovery time. The candidate uses its own listener for both exchanges.
 
-This fixture bypasses the production connection handler and uses a known request size. Cancellation of blocked operations, general HTTP framing, installed-package use and production migration require separate validation.
+This fixture bypasses the production connection handler and uses a known request size. Cancellation of blocked operations, general HTTP framing, exactly-once cleanup and production migration require separate validation.
 
 ## Scheduled maintenance
 
