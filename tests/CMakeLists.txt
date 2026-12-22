@@ -8,15 +8,17 @@ if(NOT HTTP_SERVER_TRANSPORT_TEST STREQUAL "")
   add_executable(transport_test transport_test.cpp)
   target_compile_features(transport_test PRIVATE cxx_std_20)
   target_link_libraries(transport_test PRIVATE http_server GTest::gtest_main)
+  # Observe the listener without racing a separate port reservation.
+  target_link_options(transport_test PRIVATE "LINKER:--wrap=listen")
   if(HTTP_SERVER_TRANSPORT_TEST STREQUAL "installed")
     target_link_libraries(transport_test PRIVATE NetworkingLibrary::loopback)
     target_compile_definitions(transport_test PRIVATE TEST_LOOPBACK_TRANSPORT)
   elseif(HTTP_SERVER_TRANSPORT_TEST STREQUAL "loopback")
     target_link_libraries(transport_test PRIVATE networking_loopback)
     target_compile_definitions(transport_test PRIVATE TEST_LOOPBACK_TRANSPORT)
-  else()
-    # Legacy GetPort returns the requested port (zero), not the port assigned by Linux.
-    target_link_options(transport_test PRIVATE "LINKER:--wrap=listen")
+  endif()
+  if(NOT HTTP_SERVER_TRANSPORT_TEST STREQUAL "legacy")
+    target_link_options(transport_test PRIVATE "LINKER:--wrap=accept4" "LINKER:--wrap=close")
   endif()
   gtest_discover_tests(transport_test
     TEST_PREFIX "${HTTP_SERVER_TRANSPORT_TEST}."

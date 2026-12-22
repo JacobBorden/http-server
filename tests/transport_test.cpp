@@ -15,6 +15,7 @@
 #include <tcp/loopback.h>
 #else
 #include "server.h"
+#endif
 
 // Observe the kernel-assigned port without reserving and releasing a second socket.
 static int listenerFd = -1;
@@ -24,6 +25,28 @@ extern "C" int __wrap_listen(int fd, int backlog) {
     if (result == 0)
         listenerFd = fd;
     return result;
+}
+
+#ifdef TEST_LOOPBACK_TRANSPORT
+// Single-threaded fixture. Track the two server descriptors, excluding the peer.
+static int acceptedFd = -1;
+static int listenerCloses = 0;
+static int acceptedCloses = 0;
+extern "C" int __real_accept4(int, sockaddr*, socklen_t*, int);
+extern "C" int __wrap_accept4(int fd, sockaddr* address, socklen_t* size, int flags) {
+    const int result = __real_accept4(fd, address, size, flags);
+    if (fd == listenerFd && result >= 0)
+        acceptedFd = result;
+    return result;
+}
+
+extern "C" int __real_close(int);
+extern "C" int __wrap_close(int fd) {
+    if (fd >= 0 && fd == listenerFd)
+        ++listenerCloses;
+    if (fd >= 0 && fd == acceptedFd)
+        ++acceptedCloses;
+    return __real_close(fd);
 }
 #endif
 
@@ -39,7 +62,6 @@ struct SocketFd {
     }
 };
 
-#ifndef TEST_LOOPBACK_TRANSPORT
 void expectClosed(int fd) {
     const int result = ::fcntl(fd, F_GETFD);
     const int error = errno;
@@ -47,6 +69,21 @@ void expectClosed(int fd) {
     EXPECT_EQ(error, EBADF);
 }
 
+#ifdef TEST_LOOPBACK_TRANSPORT
+// Construct before both owners so the counts include their destructors.
+struct CloseAudit {
+    CloseAudit() {
+        listenerFd = acceptedFd = -1;
+        listenerCloses = acceptedCloses = 0;
+    }
+    ~CloseAudit() {
+        if (listenerFd >= 0)
+            EXPECT_EQ(listenerCloses, 1);
+        if (acceptedFd >= 0)
+            EXPECT_EQ(acceptedCloses, 1);
+    }
+};
+#else
 struct LegacyListener {
     Networking::Server server;
     explicit LegacyListener(int port) : server(port, Networking::IPv4) {}
@@ -73,8 +110,10 @@ void checkRestart(CloseFirst first) {
         const int port = ntohs(address.sin_port);
 #ifdef TEST_LOOPBACK_TRANSPORT
         using namespace Networking::tcp;
+        CloseAudit audit;
         auto listener = Listener::listen(port);
         ASSERT_EQ(listener.status, Status::complete) << listener.error.message();
+        ASSERT_GE(listenerFd, 0);
         const int boundPort = listener.owner.port();
 #else
         if (pass == 1 && first == CloseFirst::server) {
@@ -117,6 +156,7 @@ void checkRestart(CloseFirst first) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
         auto client = listener.owner.accept(deadline);
         ASSERT_EQ(client.status, Status::complete);
+        ASSERT_GE(acceptedFd, 0);
         std::string received(request.size(), '\0');
         const auto read = client.owner.receive_exact(std::as_writable_bytes(std::span(received)), deadline);
         ASSERT_EQ(read.status, Status::complete);
@@ -138,6 +178,11 @@ void checkRestart(CloseFirst first) {
         EXPECT_FALSE(client.owner.is_open());
         listener.owner.close();
         EXPECT_FALSE(listener.owner.is_open());
+        expectClosed(acceptedFd);
+        expectClosed(listenerFd);
+        // Repeated close and subsequent destruction must leave both descriptors alone.
+        client.owner.close();
+        listener.owner.close();
         const auto& wire = expected;
 #else
         // This pin sends with strlen. Characterize the exact short write, not binary success.
