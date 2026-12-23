@@ -96,6 +96,20 @@ struct LegacyListener {
 
 enum class CloseFirst { peer, server };
 
+void expectWireThroughEof(int fd, const std::string& expected) {
+    std::string actual;
+    char buffer[128];
+    for (;;) {
+        const auto count = ::recv(fd, buffer, sizeof(buffer), 0);
+        ASSERT_GE(count, 0);
+        if (count == 0)
+            break;
+        actual.append(buffer, count);
+        ASSERT_LE(actual.size(), expected.size());
+    }
+    EXPECT_EQ(actual, expected);
+}
+
 void checkRestart(CloseFirst first) {
     const std::string body("a\0\xff", 3);
     const std::string request = "POST / HTTP/1.1\r\nContent-Length: 3\r\n\r\n" + body;
@@ -194,17 +208,7 @@ void checkRestart(CloseFirst first) {
         EXPECT_FALSE(server.ServerIsRunning());
         expectClosed(listenerFd);
 #endif
-        std::string actual;
-        char buffer[128];
-        for (;;) {
-            const auto count = ::recv(peer.fd, buffer, sizeof(buffer), 0);
-            ASSERT_GE(count, 0);
-            if (count == 0)
-                break;
-            actual.append(buffer, count);
-            ASSERT_LE(actual.size(), expected.size());
-        }
-        EXPECT_EQ(actual, wire);
+        ASSERT_NO_FATAL_FAILURE(expectWireThroughEof(peer.fd, wire));
     }
 }
 
@@ -215,4 +219,60 @@ TEST(Transport, PeerFirstBinaryPostAndRestart) {
 TEST(Transport, ServerFirstBinaryPostAndRestart) {
     checkRestart(CloseFirst::server);
 }
+
+#ifdef TEST_LOOPBACK_TRANSPORT
+TEST(Transport, FragmentedPostPreservesAllBytesBeforeLegacyFolding) {
+    using namespace Networking::tcp;
+    CloseAudit audit;
+    auto listener = Listener::listen(0);
+    ASSERT_EQ(listener.status, Status::complete) << listener.error.message();
+    ASSERT_GE(listenerFd, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(listener.owner.port());
+    SocketFd peer;
+    ASSERT_GE(peer.fd, 0);
+    ASSERT_EQ(::connect(peer.fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    auto client = listener.owner.accept(deadline);
+    ASSERT_EQ(client.status, Status::complete);
+    ASSERT_GE(acceptedFd, 0);
+
+    const std::string header = "POST / HTTP/1.1\r\nContent-Length: 256\r\n\r\n";
+    std::string body;
+    for (int byte = 0; byte < 256; ++byte)
+        body.push_back(static_cast<char>(byte));
+    const auto request = header + body;
+    std::string received(request.size(), '\0');
+    // Read each fragment before sending the next, splitting CRLF and stopping after NUL.
+    std::size_t offset = 0;
+    for (const auto end : {header.size() - 1, header.size() + 1, request.size()}) {
+        SCOPED_TRACE(offset);
+        const auto length = end - offset;
+        ASSERT_EQ(::send(peer.fd, request.data() + offset, length, MSG_NOSIGNAL), length);
+        auto fragment = std::span(received).subspan(offset, length);
+        const auto read = client.owner.receive_exact(std::as_writable_bytes(fragment), deadline);
+        ASSERT_EQ(read.status, Status::complete);
+        ASSERT_EQ(read.bytes, length);
+        offset = end;
+    }
+    ASSERT_EQ(::shutdown(peer.fd, SHUT_WR), 0);
+    ASSERT_EQ(received, request);
+
+    // The parser still folds lines. Only LF disappears from this ordered byte sequence.
+    auto folded = body;
+    folded.erase(0x0a, 1);
+    const std::string expected =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 255\r\n\r\n" + folded;
+    const auto response = HTTP::GenerateResponse(HTTP::ParseHttpRequest(received));
+    ASSERT_EQ(response, expected);
+    const auto sent = client.owner.send_all(std::as_bytes(std::span(response)), deadline);
+    ASSERT_EQ(sent.status, Status::complete);
+    ASSERT_EQ(sent.bytes, expected.size());
+    client.owner.close();
+    listener.owner.close();
+    expectWireThroughEof(peer.fd, expected);
+}
+#endif
 } // namespace
