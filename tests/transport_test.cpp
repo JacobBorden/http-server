@@ -221,19 +221,57 @@ TEST(Transport, ServerFirstBinaryPostAndRestart) {
 }
 
 #ifdef TEST_LOOPBACK_TRANSPORT
+void connectPeer(const SocketFd& peer, int port) {
+    ASSERT_GT(port, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(port);
+    ASSERT_GE(peer.fd, 0);
+    ASSERT_EQ(::connect(peer.fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
+}
+
+TEST(Transport, IncompleteBinaryPostReportsEofAndReleasesOwners) {
+    using namespace Networking::tcp;
+    CloseAudit audit;
+    SocketFd peer;
+    {
+        auto listener = Listener::listen(0);
+        ASSERT_EQ(listener.status, Status::complete) << listener.error.message();
+        ASSERT_GE(listenerFd, 0);
+        ASSERT_NO_FATAL_FAILURE(connectPeer(peer, listener.owner.port()));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        auto client = listener.owner.accept(deadline);
+        ASSERT_EQ(client.status, Status::complete);
+        ASSERT_GE(acceptedFd, 0);
+
+        const std::string partial = "POST / HTTP/1.1\r\nContent-Length: 3\r\n\r\n" +
+                                    std::string("a\0", 2);
+        ASSERT_EQ(::send(peer.fd, partial.data(), partial.size(), MSG_NOSIGNAL), partial.size());
+        ASSERT_EQ(::shutdown(peer.fd, SHUT_WR), 0);
+        std::string received(partial.size() + 1, '?');
+        const auto read = client.owner.receive_exact(std::as_writable_bytes(std::span(received)), deadline);
+        EXPECT_EQ(read.status, Status::eof);
+        EXPECT_FALSE(read.error);
+        EXPECT_EQ(read.bytes, partial.size());
+        EXPECT_EQ(received, partial + '?');
+        EXPECT_TRUE(client.owner.is_open());
+        EXPECT_TRUE(listener.owner.is_open());
+        // Leave both owners to clean up the incomplete exchange without explicit close.
+    }
+    expectClosed(acceptedFd);
+    expectClosed(listenerFd);
+    expectWireThroughEof(peer.fd, "");
+}
+
 TEST(Transport, FragmentedPostPreservesAllBytesBeforeLegacyFolding) {
     using namespace Networking::tcp;
     CloseAudit audit;
     auto listener = Listener::listen(0);
     ASSERT_EQ(listener.status, Status::complete) << listener.error.message();
     ASSERT_GE(listenerFd, 0);
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    address.sin_port = htons(listener.owner.port());
     SocketFd peer;
-    ASSERT_GE(peer.fd, 0);
-    ASSERT_EQ(::connect(peer.fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
+    ASSERT_NO_FATAL_FAILURE(connectPeer(peer, listener.owner.port()));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     auto client = listener.owner.accept(deadline);
     ASSERT_EQ(client.status, Status::complete);
