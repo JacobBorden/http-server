@@ -12,6 +12,7 @@
 #include <string>
 
 #ifdef TEST_LOOPBACK_TRANSPORT
+#include <system_error>
 #include <tcp/loopback.h>
 #else
 #include "server.h"
@@ -28,7 +29,17 @@ extern "C" int __wrap_listen(int fd, int backlog) {
 }
 
 #ifdef TEST_LOOPBACK_TRANSPORT
-// Single-threaded fixture. Track the two server descriptors, excluding the peer.
+// Single-threaded fixture. Track server descriptors, excluding the peer.
+static int failedBindFd = -1;
+static int failedBindCloses = 0;
+extern "C" int __real_bind(int, const sockaddr*, socklen_t);
+extern "C" int __wrap_bind(int fd, const sockaddr* address, socklen_t size) {
+    const int result = __real_bind(fd, address, size);
+    if (result < 0)
+        failedBindFd = fd;
+    return result;
+}
+
 static int acceptedFd = -1;
 static int listenerCloses = 0;
 static int acceptedCloses = 0;
@@ -42,6 +53,8 @@ extern "C" int __wrap_accept4(int fd, sockaddr* address, socklen_t* size, int fl
 
 extern "C" int __real_close(int);
 extern "C" int __wrap_close(int fd) {
+    if (fd >= 0 && fd == failedBindFd)
+        ++failedBindCloses;
     if (fd >= 0 && fd == listenerFd)
         ++listenerCloses;
     if (fd >= 0 && fd == acceptedFd)
@@ -70,6 +83,26 @@ void expectClosed(int fd) {
 }
 
 #ifdef TEST_LOOPBACK_TRANSPORT
+void expectBusyPort(int port) {
+    using namespace Networking::tcp;
+    failedBindFd = -1;
+    failedBindCloses = 0;
+    {
+        auto conflict = Listener::listen(port);
+        EXPECT_EQ(conflict.status, Status::error);
+        EXPECT_EQ(conflict.error, std::make_error_code(std::errc::address_in_use));
+        EXPECT_FALSE(conflict.owner.is_open());
+        EXPECT_EQ(conflict.owner.port(), 0);
+        ASSERT_GE(failedBindFd, 0);
+        EXPECT_NE(failedBindFd, listenerFd);
+        EXPECT_EQ(failedBindCloses, 1);
+        expectClosed(failedBindFd);
+    }
+    EXPECT_EQ(failedBindCloses, 1);
+    // The peer can reuse this descriptor number as soon as it opens.
+    failedBindFd = -1;
+}
+
 // Construct before both owners so the counts include their destructors.
 struct CloseAudit {
     CloseAudit() {
@@ -152,6 +185,9 @@ void checkRestart(CloseFirst first) {
 #endif
         ASSERT_GT(boundPort, 0);
         if (pass == 0) {
+#ifdef TEST_LOOPBACK_TRANSPORT
+            ASSERT_NO_FATAL_FAILURE(expectBusyPort(boundPort));
+#endif
             address.sin_port = htons(boundPort);
         } else {
             ASSERT_EQ(boundPort, port);

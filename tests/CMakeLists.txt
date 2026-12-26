@@ -18,7 +18,8 @@ if(NOT HTTP_SERVER_TRANSPORT_TEST STREQUAL "")
     target_compile_definitions(transport_test PRIVATE TEST_LOOPBACK_TRANSPORT)
   endif()
   if(NOT HTTP_SERVER_TRANSPORT_TEST STREQUAL "legacy")
-    target_link_options(transport_test PRIVATE "LINKER:--wrap=accept4" "LINKER:--wrap=close")
+    target_link_options(transport_test PRIVATE
+      "LINKER:--wrap=bind" "LINKER:--wrap=accept4" "LINKER:--wrap=close")
   endif()
   gtest_discover_tests(transport_test
     TEST_PREFIX "${HTTP_SERVER_TRANSPORT_TEST}."
