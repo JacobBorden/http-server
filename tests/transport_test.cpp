@@ -1,0 +1,352 @@
+#include "http.h"
+#include <gtest/gtest.h>
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <chrono>
+#include <span>
+#include <string>
+
+#ifdef TEST_LOOPBACK_TRANSPORT
+#include <system_error>
+#include <tcp/loopback.h>
+#else
+#include "server.h"
+#endif
+
+// Observe the kernel-assigned port without reserving and releasing a second socket.
+static int listenerFd = -1;
+extern "C" int __real_listen(int, int);
+extern "C" int __wrap_listen(int fd, int backlog) {
+    const int result = __real_listen(fd, backlog);
+    if (result == 0)
+        listenerFd = fd;
+    return result;
+}
+
+#ifdef TEST_LOOPBACK_TRANSPORT
+// Single-threaded fixture. Track server descriptors, excluding the peer.
+static int failedBindFd = -1;
+static int failedBindCloses = 0;
+extern "C" int __real_bind(int, const sockaddr*, socklen_t);
+extern "C" int __wrap_bind(int fd, const sockaddr* address, socklen_t size) {
+    const int result = __real_bind(fd, address, size);
+    if (result < 0)
+        failedBindFd = fd;
+    return result;
+}
+
+static int acceptedFd = -1;
+static int listenerCloses = 0;
+static int acceptedCloses = 0;
+extern "C" int __real_accept4(int, sockaddr*, socklen_t*, int);
+extern "C" int __wrap_accept4(int fd, sockaddr* address, socklen_t* size, int flags) {
+    const int result = __real_accept4(fd, address, size, flags);
+    if (fd == listenerFd && result >= 0)
+        acceptedFd = result;
+    return result;
+}
+
+extern "C" int __real_close(int);
+extern "C" int __wrap_close(int fd) {
+    if (fd >= 0 && fd == failedBindFd)
+        ++failedBindCloses;
+    if (fd >= 0 && fd == listenerFd)
+        ++listenerCloses;
+    if (fd >= 0 && fd == acceptedFd)
+        ++acceptedCloses;
+    return __real_close(fd);
+}
+#endif
+
+namespace {
+struct SocketFd {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    SocketFd() = default;
+    SocketFd(const SocketFd&) = delete;
+    SocketFd& operator=(const SocketFd&) = delete;
+    ~SocketFd() {
+        if (fd >= 0)
+            ::close(fd);
+    }
+};
+
+void expectClosed(int fd) {
+    const int result = ::fcntl(fd, F_GETFD);
+    const int error = errno;
+    EXPECT_EQ(result, -1);
+    EXPECT_EQ(error, EBADF);
+}
+
+#ifdef TEST_LOOPBACK_TRANSPORT
+void expectBusyPort(int port) {
+    using namespace Networking::tcp;
+    failedBindFd = -1;
+    failedBindCloses = 0;
+    {
+        auto conflict = Listener::listen(port);
+        EXPECT_EQ(conflict.status, Status::error);
+        EXPECT_EQ(conflict.error, std::make_error_code(std::errc::address_in_use));
+        EXPECT_FALSE(conflict.owner.is_open());
+        EXPECT_EQ(conflict.owner.port(), 0);
+        ASSERT_GE(failedBindFd, 0);
+        EXPECT_NE(failedBindFd, listenerFd);
+        EXPECT_EQ(failedBindCloses, 1);
+        expectClosed(failedBindFd);
+    }
+    EXPECT_EQ(failedBindCloses, 1);
+    // The peer can reuse this descriptor number as soon as it opens.
+    failedBindFd = -1;
+}
+
+// Construct before both owners so the counts include their destructors.
+struct CloseAudit {
+    CloseAudit() {
+        listenerFd = acceptedFd = -1;
+        listenerCloses = acceptedCloses = 0;
+    }
+    ~CloseAudit() {
+        if (listenerFd >= 0)
+            EXPECT_EQ(listenerCloses, 1);
+        if (acceptedFd >= 0)
+            EXPECT_EQ(acceptedCloses, 1);
+    }
+};
+#else
+struct LegacyListener {
+    Networking::Server server;
+    explicit LegacyListener(int port) : server(port, Networking::IPv4) {}
+    ~LegacyListener() {
+        if (server.ServerIsRunning())
+            server.Shutdown();
+    }
+};
+#endif
+
+enum class CloseFirst { peer, server };
+
+void expectWireThroughEof(int fd, const std::string& expected) {
+    std::string actual;
+    char buffer[128];
+    for (;;) {
+        const auto count = ::recv(fd, buffer, sizeof(buffer), 0);
+        ASSERT_GE(count, 0);
+        if (count == 0)
+            break;
+        actual.append(buffer, count);
+        ASSERT_LE(actual.size(), expected.size());
+    }
+    EXPECT_EQ(actual, expected);
+}
+
+void checkRestart(CloseFirst first) {
+    const std::string body("a\0\xff", 3);
+    const std::string request = "POST / HTTP/1.1\r\nContent-Length: 3\r\n\r\n" + body;
+    const std::string expected =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 3\r\n\r\n" + body;
+
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    for (int pass = 0; pass < 2; ++pass) {
+        SCOPED_TRACE(pass);
+        const int port = ntohs(address.sin_port);
+#ifdef TEST_LOOPBACK_TRANSPORT
+        using namespace Networking::tcp;
+        CloseAudit audit;
+        auto listener = Listener::listen(port);
+        ASSERT_EQ(listener.status, Status::complete) << listener.error.message();
+        ASSERT_GE(listenerFd, 0);
+        const int boundPort = listener.owner.port();
+#else
+        if (pass == 1 && first == CloseFirst::server) {
+            // Probe the legacy bind directly. Its constructor retries and can exit on failure.
+            SocketFd replacement;
+            ASSERT_GE(replacement.fd, 0);
+            const int result = ::bind(replacement.fd, reinterpret_cast<sockaddr*>(&address), sizeof(address));
+            const int error = errno;
+            ASSERT_EQ(result, -1);
+            EXPECT_EQ(error, EADDRINUSE);
+            return;
+        }
+        listenerFd = -1;
+        LegacyListener listener(port);
+        auto& server = listener.server;
+        ASSERT_GE(listenerFd, 0);
+        sockaddr_in bound{};
+        socklen_t size = sizeof(bound);
+        ASSERT_EQ(::getsockname(listenerFd, reinterpret_cast<sockaddr*>(&bound), &size), 0);
+        ASSERT_EQ(bound.sin_addr.s_addr, htonl(INADDR_LOOPBACK));
+        const int boundPort = ntohs(bound.sin_port);
+#endif
+        ASSERT_GT(boundPort, 0);
+        if (pass == 0) {
+#ifdef TEST_LOOPBACK_TRANSPORT
+            ASSERT_NO_FATAL_FAILURE(expectBusyPort(boundPort));
+#endif
+            address.sin_port = htons(boundPort);
+        } else {
+            ASSERT_EQ(boundPort, port);
+        }
+
+        SocketFd peer;
+        ASSERT_GE(peer.fd, 0);
+        ASSERT_EQ(::connect(peer.fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
+        ASSERT_EQ(::send(peer.fd, request.data(), request.size(), MSG_NOSIGNAL), request.size());
+        // In the server-first case the peer stays writable until it observes EOF.
+        if (first == CloseFirst::peer) {
+            ASSERT_EQ(::shutdown(peer.fd, SHUT_WR), 0);
+        }
+
+#ifdef TEST_LOOPBACK_TRANSPORT
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        auto client = listener.owner.accept(deadline);
+        ASSERT_EQ(client.status, Status::complete);
+        ASSERT_GE(acceptedFd, 0);
+        std::string received(request.size(), '\0');
+        const auto read = client.owner.receive_exact(std::as_writable_bytes(std::span(received)), deadline);
+        ASSERT_EQ(read.status, Status::complete);
+        ASSERT_EQ(read.bytes, request.size());
+#else
+        auto client = server.Accept();
+        const auto bytes = server.Receive(client);
+        const std::string received(bytes.begin(), bytes.end());
+#endif
+        EXPECT_EQ(received, request);
+        const auto response = HTTP::GenerateResponse(HTTP::ParseHttpRequest(received));
+        EXPECT_EQ(response, expected);
+
+#ifdef TEST_LOOPBACK_TRANSPORT
+        const auto sent = client.owner.send_all(std::as_bytes(std::span(response)), deadline);
+        EXPECT_EQ(sent.status, Status::complete);
+        EXPECT_EQ(sent.bytes, expected.size());
+        client.owner.close();
+        EXPECT_FALSE(client.owner.is_open());
+        listener.owner.close();
+        EXPECT_FALSE(listener.owner.is_open());
+        expectClosed(acceptedFd);
+        expectClosed(listenerFd);
+        // Repeated close and subsequent destruction must leave both descriptors alone.
+        client.owner.close();
+        listener.owner.close();
+        const auto& wire = expected;
+#else
+        // This pin sends with strlen. Characterize the exact short write, not binary success.
+        const auto wire = expected.substr(0, expected.find('\0'));
+        EXPECT_EQ(server.Send(response.c_str(), client), wire.size());
+        server.DisconnectClient(client);
+        expectClosed(client.clientSocket);
+        server.Shutdown();
+        EXPECT_FALSE(server.ServerIsRunning());
+        expectClosed(listenerFd);
+#endif
+        ASSERT_NO_FATAL_FAILURE(expectWireThroughEof(peer.fd, wire));
+    }
+}
+
+TEST(Transport, PeerFirstBinaryPostAndRestart) {
+    checkRestart(CloseFirst::peer);
+}
+
+TEST(Transport, ServerFirstBinaryPostAndRestart) {
+    checkRestart(CloseFirst::server);
+}
+
+#ifdef TEST_LOOPBACK_TRANSPORT
+void connectPeer(const SocketFd& peer, int port) {
+    ASSERT_GT(port, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(port);
+    ASSERT_GE(peer.fd, 0);
+    ASSERT_EQ(::connect(peer.fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
+}
+
+TEST(Transport, IncompleteBinaryPostReportsEofAndReleasesOwners) {
+    using namespace Networking::tcp;
+    CloseAudit audit;
+    SocketFd peer;
+    {
+        auto listener = Listener::listen(0);
+        ASSERT_EQ(listener.status, Status::complete) << listener.error.message();
+        ASSERT_GE(listenerFd, 0);
+        ASSERT_NO_FATAL_FAILURE(connectPeer(peer, listener.owner.port()));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        auto client = listener.owner.accept(deadline);
+        ASSERT_EQ(client.status, Status::complete);
+        ASSERT_GE(acceptedFd, 0);
+
+        const std::string partial = "POST / HTTP/1.1\r\nContent-Length: 3\r\n\r\n" +
+                                    std::string("a\0", 2);
+        ASSERT_EQ(::send(peer.fd, partial.data(), partial.size(), MSG_NOSIGNAL), partial.size());
+        ASSERT_EQ(::shutdown(peer.fd, SHUT_WR), 0);
+        std::string received(partial.size() + 1, '?');
+        const auto read = client.owner.receive_exact(std::as_writable_bytes(std::span(received)), deadline);
+        EXPECT_EQ(read.status, Status::eof);
+        EXPECT_FALSE(read.error);
+        EXPECT_EQ(read.bytes, partial.size());
+        EXPECT_EQ(received, partial + '?');
+        EXPECT_TRUE(client.owner.is_open());
+        EXPECT_TRUE(listener.owner.is_open());
+        // Leave both owners to clean up the incomplete exchange without explicit close.
+    }
+    expectClosed(acceptedFd);
+    expectClosed(listenerFd);
+    expectWireThroughEof(peer.fd, "");
+}
+
+TEST(Transport, FragmentedPostPreservesAllBytesBeforeLegacyFolding) {
+    using namespace Networking::tcp;
+    CloseAudit audit;
+    auto listener = Listener::listen(0);
+    ASSERT_EQ(listener.status, Status::complete) << listener.error.message();
+    ASSERT_GE(listenerFd, 0);
+    SocketFd peer;
+    ASSERT_NO_FATAL_FAILURE(connectPeer(peer, listener.owner.port()));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    auto client = listener.owner.accept(deadline);
+    ASSERT_EQ(client.status, Status::complete);
+    ASSERT_GE(acceptedFd, 0);
+
+    const std::string header = "POST / HTTP/1.1\r\nContent-Length: 256\r\n\r\n";
+    std::string body;
+    for (int byte = 0; byte < 256; ++byte)
+        body.push_back(static_cast<char>(byte));
+    const auto request = header + body;
+    std::string received(request.size(), '\0');
+    // Read each fragment before sending the next, splitting CRLF and stopping after NUL.
+    std::size_t offset = 0;
+    for (const auto end : {header.size() - 1, header.size() + 1, request.size()}) {
+        SCOPED_TRACE(offset);
+        const auto length = end - offset;
+        ASSERT_EQ(::send(peer.fd, request.data() + offset, length, MSG_NOSIGNAL), length);
+        auto fragment = std::span(received).subspan(offset, length);
+        const auto read = client.owner.receive_exact(std::as_writable_bytes(fragment), deadline);
+        ASSERT_EQ(read.status, Status::complete);
+        ASSERT_EQ(read.bytes, length);
+        offset = end;
+    }
+    ASSERT_EQ(::shutdown(peer.fd, SHUT_WR), 0);
+    ASSERT_EQ(received, request);
+
+    // The parser still folds lines. Only LF disappears from this ordered byte sequence.
+    auto folded = body;
+    folded.erase(0x0a, 1);
+    const std::string expected =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 255\r\n\r\n" + folded;
+    const auto response = HTTP::GenerateResponse(HTTP::ParseHttpRequest(received));
+    ASSERT_EQ(response, expected);
+    const auto sent = client.owner.send_all(std::as_bytes(std::span(response)), deadline);
+    ASSERT_EQ(sent.status, Status::complete);
+    ASSERT_EQ(sent.bytes, expected.size());
+    client.owner.close();
+    listener.owner.close();
+    expectWireThroughEof(peer.fd, expected);
+}
+#endif
+} // namespace

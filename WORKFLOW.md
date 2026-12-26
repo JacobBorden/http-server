@@ -1,0 +1,63 @@
+# Development and maintenance workflow
+
+Start from current origin/master in an isolated branch or worktree. Preserve unrelated local changes. Search existing PRs and issues before opening a new one; compare actual diffs and test evidence, not titles. Extend an existing suitable PR when possible. Keep each change bounded and reviewable.
+
+## Validation
+
+```sh
+cmake -S . -B build -G Ninja -DBUILD_TESTING=ON -DHTTP_SERVER_VERIFY_NETWORKING_PIN=ON -DCMAKE_BUILD_TYPE=Debug
+cmake --build build --parallel 2
+ctest --test-dir build --output-on-failure --no-tests=error
+```
+
+Repeat in a separate Release build directory. CMake fetches external dependencies when needed; no manual dependency checkout is required. GitHub CMake checks run for master pushes, PRs, and manual dispatch. A zero-test run is a failure. Do not run demo executables against public services as a build check.
+
+Fresh CMake fetches pinned Google Test and NetworkingLibrary revisions into the build tree. With the verification option enabled, configure prints the NetworkingLibrary Git HEAD and fails if it cannot read the revision or the revision differs from the pin. Use a fresh build directory without source overrides to reproduce CI. The check compares commits only. It does not inspect local modifications or test transport behavior. The option defaults to OFF so local builds can still use source archives.
+
+CTest covers request parsing, response generation, traversal protection, and binary response length. Response bodies now use the exact file length, preserving embedded null bytes and avoiding reads beyond the allocated buffer.
+
+## Linux transport comparison
+
+Use three fresh build directories per configuration on Linux with GCC, GNU ld and CMake 3.20 or newer. Repeat with `Release`.
+
+```sh
+mkdir -p build
+for mode in legacy loopback; do
+  dir="build/Debug-$mode"
+  cmake -S . -B "$dir" -G Ninja -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Debug \
+    -DHTTP_SERVER_TRANSPORT_TEST="$mode" &&
+  cmake --build "$dir" --parallel 2 &&
+  ctest --test-dir "$dir" --output-on-failure --no-tests=error || exit 1
+done
+bash tests/check-installed-loopback.sh Debug build/Debug-installed
+```
+
+All three modes require Git pin verification. An empty setting (the default) keeps the original dependency and skips the socket fixture. The `loopback` setting selects the candidate checkout for that build only. Only the test executable calls its new TCP API. The server executable still uses the legacy API.
+
+The script fetches NetworkingLibrary `f3bb2d84b8fdb7a5466443d8c91c7a97c7273efd` by commit, verifies HEAD and installs its loopback package in a new directory. It moves the install to a path containing a space and moves the original producer tree away. The `installed` build finds `NetworkingLibrary::loopback` only under that prefix and links it to the same fixture. The HTTP server still builds against `928837c`. The package exports no revision metadata, so use the script for reproducible pin evidence. To repeat the previous installed comparison, rebuild with the script pin set to `618367879c30245a7e18866b5ab66e4a7b78418a` in a fresh directory.
+
+Each restart test sends a three-byte POST body (`61 00 ff`) to an ephemeral IPv4 loopback port. It passes the received byte count to the HTTP parser, checks the complete echo in memory and compares the wire bytes through EOF. The peer either half-closes immediately after sending or keeps its write side open until it reads EOF from the server. After closing the connection and listener, each test checks immediate reuse of the same port. CTest gives each close order its own 15-second timeout.
+
+| Linux transport | Peer closes first | Server closes first |
+| --- | --- | --- |
+| `legacy` at `928837c` | Both exchanges deliver only `61` despite a declared length of three. | Only `61` arrives. A direct bind on the same address must fail with `EADDRINUSE`. |
+| `loopback` at `e11d6c4` | Both exchanges deliver all three bytes. | Both exchanges deliver all three bytes. |
+| `installed` from `f3bb2d8` | Both exchanges deliver all three bytes. | Both exchanges deliver all three bytes. |
+
+The legacy checks characterize known failures. After a server-first close the test verifies that the legacy connection and listener descriptors are closed, then uses the same bind settings directly because the legacy constructor retries and can exit. This check establishes no recovery time. The candidate uses its own listener for both exchanges.
+
+The source and installed candidates also receive a POST containing bytes `00` through `ff` in order. The fixture reads three fragments under one deadline, splitting the final header CRLF and pausing after the first body byte (NUL). It checks the entire request before parsing. Legacy line folding removes LF from this body, so the exact response through EOF must declare and contain 255 bytes. Raw body preservation remains separate in #136.
+
+For the source and installed candidates, the single-threaded fixture observes Linux `bind`, `listen`, `accept4` and `close` with GNU ld wrappers. Before the first POST in each restart test, a second listener attempts to bind the occupied port. It must report `EADDRINUSE`, return a closed owner with port zero and close its descriptor exactly once before returning. Destruction must leave the close count unchanged. The original listener must still serve the POST and restart on the same port.
+
+The restart tests check that the accepted socket and listener are closed immediately, then repeat both close calls. Each descriptor must receive exactly one native close call through owner destruction.
+
+An incomplete POST declares three body bytes and sends only two (61 00) before the peer half-closes. Both loopback candidates must report EOF with the exact partial count, preserve all received bytes and leave the missing byte untouched. The socket and listener stay open until scope exit. Their destructors must close both descriptors exactly once. The peer must see EOF without a response. This test stops before parsing.
+
+This fixture bypasses the production connection handler and uses a known request size. Cancellation of blocked operations, general HTTP framing, cleanup on other failure paths and production migration require separate validation.
+
+## Scheduled maintenance
+
+A Codex weekday maintenance automation checks current master and open PRs, prioritizes a failing check or a tested canonical PR, and handles at most one bounded repair per run. Existing unreleased work and clean user checkouts must be preserved. New work is committed and pushed on an isolated branch with a draft PR; existing PR repairs are revalidated on their new head. Review and merge remain separate decisions. Never bulk-close equivalent-looking PRs or deploy/release automatically.
+
+Record the checked SHA, command results and nonzero test counts in automation memory. Track the selected canonical PR and already-reported blockers to avoid repeated work. Alerts go only to private #codex-ops (C0C01JWQ77Y) for a meaningful change, failure, recovery, or required user action. Record delivery only after Slack confirms it; keep unchanged runs quiet.
