@@ -34,7 +34,7 @@ bash tests/check-installed-loopback.sh Debug build/Debug-installed
 
 All three modes require Git pin verification. An empty setting (the default) keeps the original dependency and skips the socket fixture. The `loopback` setting selects the candidate checkout for that build only. Only the test executable calls its new TCP API. The server executable still uses the legacy API.
 
-The script fetches NetworkingLibrary `f3bb2d84b8fdb7a5466443d8c91c7a97c7273efd` by commit, verifies HEAD and installs its loopback package in a new directory. It moves the install to a path containing a space and moves the original producer tree away. The `installed` build finds `NetworkingLibrary::loopback` only under that prefix and links it to the same fixture. The HTTP server still builds against `928837c`. The package exports no revision metadata, so use the script for reproducible pin evidence. To repeat the previous installed comparison, rebuild with the script pin set to `618367879c30245a7e18866b5ab66e4a7b78418a` in a fresh directory.
+The script fetches NetworkingLibrary `ee88c303def37b15672e5636be4d2b13227c7c7b` by commit, verifies HEAD and installs its loopback package in a new directory. It moves the install to a path containing a space and moves the original producer tree away. The `installed` build finds `NetworkingLibrary::loopback` only under that prefix and links it to the same fixture. The HTTP server still builds against `928837c`. The package exports no revision metadata, so use the script for reproducible pin evidence. To repeat the previous installed comparison, rebuild with the script pin set to `f3bb2d84b8fdb7a5466443d8c91c7a97c7273efd` in a fresh directory.
 
 Each restart test sends a three-byte POST body (`61 00 ff`) to an ephemeral IPv4 loopback port. It passes the received byte count to the HTTP parser, checks the complete echo in memory and compares the wire bytes through EOF. The peer either half-closes immediately after sending or keeps its write side open until it reads EOF from the server. After closing the connection and listener, each test checks immediate reuse of the same port. CTest gives each close order its own 15-second timeout.
 
@@ -42,13 +42,15 @@ Each restart test sends a three-byte POST body (`61 00 ff`) to an ephemeral IPv4
 | --- | --- | --- |
 | `legacy` at `928837c` | Both exchanges deliver only `61` despite a declared length of three. | Only `61` arrives. A direct bind on the same address must fail with `EADDRINUSE`. |
 | `loopback` at `e11d6c4` | Both exchanges deliver all three bytes. | Both exchanges deliver all three bytes. |
-| `installed` from `f3bb2d8` | Both exchanges deliver all three bytes. | Both exchanges deliver all three bytes. |
+| `installed` from `ee88c30` | Both exchanges deliver all three bytes. | Both exchanges deliver all three bytes. |
 
 The legacy checks characterize known failures. After a server-first close the test verifies that the legacy connection and listener descriptors are closed, then uses the same bind settings directly because the legacy constructor retries and can exit. This check establishes no recovery time. The candidate uses its own listener for both exchanges.
 
 The source and installed candidates also receive a POST containing bytes `00` through `ff` in order. The fixture reads three fragments under one deadline, splitting the final header CRLF and pausing after the first body byte (NUL). It checks the entire request before parsing. Legacy line folding removes LF from this body, so the exact response through EOF must declare and contain 255 bytes. Raw body preservation remains separate in #136.
 
-For the source and installed candidates, the single-threaded fixture observes Linux `bind`, `listen`, `accept4` and `close` with GNU ld wrappers. Before the first POST in each restart test, a second listener attempts to bind the occupied port. It must report `EADDRINUSE`, return a closed owner with port zero and close its descriptor exactly once before returning. Destruction must leave the close count unchanged. The original listener must still serve the POST and restart on the same port.
+For the source and installed candidates, the single-threaded fixture observes Linux `bind`, `connect`, `listen`, `accept4` and `close` with GNU ld wrappers. Before the first POST in each restart test, a second listener attempts to bind the occupied port. It must report `EADDRINUSE`, return a closed owner with port zero and close its descriptor exactly once before returning. Destruction must leave the close count unchanged. The original listener must still serve the POST and restart on the same port.
+
+The client retry test binds a native loopback socket without listening. Both candidates must report `ECONNREFUSED` and return a closed client owner. The fixture verifies one native close before return and checks the count again after destruction. The same socket then starts listening on the reserved port. A fresh client must send the binary POST and receive the exact HTTP echo through EOF. The client operations share a three-second deadline. CTest bounds the entire test, including native server operations, to 15 seconds.
 
 The restart tests check that the accepted socket and listener are closed immediately, then repeat both close calls. Each descriptor must receive exactly one native close call through owner destruction.
 

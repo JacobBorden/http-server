@@ -29,7 +29,16 @@ extern "C" int __wrap_listen(int fd, int backlog) {
 }
 
 #ifdef TEST_LOOPBACK_TRANSPORT
-// Single-threaded fixture. Track server descriptors, excluding the peer.
+// Single-threaded fixture. A retry can reuse the failed socket's descriptor.
+static int connectFd = -1;
+static int connectCloses = 0;
+extern "C" int __real_connect(int, const sockaddr*, socklen_t);
+extern "C" int __wrap_connect(int fd, const sockaddr* address, socklen_t size) {
+    connectFd = fd;
+    connectCloses = 0;
+    return __real_connect(fd, address, size);
+}
+
 static int failedBindFd = -1;
 static int failedBindCloses = 0;
 extern "C" int __real_bind(int, const sockaddr*, socklen_t);
@@ -53,6 +62,8 @@ extern "C" int __wrap_accept4(int fd, sockaddr* address, socklen_t* size, int fl
 
 extern "C" int __real_close(int);
 extern "C" int __wrap_close(int fd) {
+    if (fd >= 0 && fd == connectFd)
+        ++connectCloses;
     if (fd >= 0 && fd == failedBindFd)
         ++failedBindCloses;
     if (fd >= 0 && fd == listenerFd)
@@ -65,8 +76,8 @@ extern "C" int __wrap_close(int fd) {
 
 namespace {
 struct SocketFd {
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    SocketFd() = default;
+    const int fd;
+    explicit SocketFd(int socket = ::socket(AF_INET, SOCK_STREAM, 0)) : fd(socket) {}
     SocketFd(const SocketFd&) = delete;
     SocketFd& operator=(const SocketFd&) = delete;
     ~SocketFd() {
@@ -106,10 +117,12 @@ void expectBusyPort(int port) {
 // Construct before both owners so the counts include their destructors.
 struct CloseAudit {
     CloseAudit() {
-        listenerFd = acceptedFd = -1;
+        listenerFd = acceptedFd = connectFd = -1;
         listenerCloses = acceptedCloses = 0;
     }
     ~CloseAudit() {
+        if (connectFd >= 0)
+            EXPECT_EQ(connectCloses, 1);
         if (listenerFd >= 0)
             EXPECT_EQ(listenerCloses, 1);
         if (acceptedFd >= 0)
@@ -265,6 +278,61 @@ void connectPeer(const SocketFd& peer, int port) {
     address.sin_port = htons(port);
     ASSERT_GE(peer.fd, 0);
     ASSERT_EQ(::connect(peer.fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
+}
+
+TEST(Transport, RefusedConnectClosesOnceAndRetriesBinaryPost) {
+    using namespace Networking::tcp;
+    CloseAudit audit;
+    // Keep the port reserved between the real refusal and the retry.
+    SocketFd server;
+    ASSERT_GE(server.fd, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t size = sizeof(address);
+    ASSERT_EQ(::bind(server.fd, reinterpret_cast<sockaddr*>(&address), size), 0);
+    ASSERT_EQ(::getsockname(server.fd, reinterpret_cast<sockaddr*>(&address), &size), 0);
+    const int port = ntohs(address.sin_port);
+    ASSERT_GT(port, 0);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    {
+        auto refused = Socket::connect(port, deadline);
+        ASSERT_EQ(refused.status, Status::error);
+        EXPECT_EQ(refused.error, std::make_error_code(std::errc::connection_refused));
+        EXPECT_FALSE(refused.owner.is_open());
+        ASSERT_GE(connectFd, 0);
+        EXPECT_EQ(connectCloses, 1);
+        expectClosed(connectFd);
+    }
+    EXPECT_EQ(connectCloses, 1);
+
+    ASSERT_EQ(::listen(server.fd, 1), 0);
+    auto peer = Socket::connect(port, deadline);
+    ASSERT_EQ(peer.status, Status::complete) << peer.error.message();
+    SocketFd accepted(::accept4(server.fd, nullptr, nullptr, SOCK_CLOEXEC));
+    ASSERT_GE(accepted.fd, 0);
+
+    const std::string body("a\0\xff", 3);
+    const std::string request = "POST / HTTP/1.1\r\nContent-Length: 3\r\n\r\n" + body;
+    const auto sent = peer.owner.send_all(std::as_bytes(std::span(request)), deadline);
+    ASSERT_EQ(sent.status, Status::complete);
+    ASSERT_EQ(sent.bytes, request.size());
+    std::string received(request.size(), '\0');
+    ASSERT_EQ(::recv(accepted.fd, received.data(), received.size(), MSG_WAITALL), request.size());
+    ASSERT_EQ(received, request);
+
+    const auto response = HTTP::GenerateResponse(HTTP::ParseHttpRequest(received));
+    const std::string expected =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 3\r\n\r\n" + body;
+    ASSERT_EQ(::send(accepted.fd, response.data(), response.size(), MSG_NOSIGNAL), response.size());
+    ASSERT_EQ(::shutdown(accepted.fd, SHUT_WR), 0);
+    std::string wire(expected.size() + 1, '?');
+    const auto read = peer.owner.receive_exact(std::as_writable_bytes(std::span(wire)), deadline);
+    EXPECT_EQ(read.status, Status::eof);
+    EXPECT_FALSE(read.error);
+    EXPECT_EQ(read.bytes, expected.size());
+    EXPECT_EQ(wire, expected + '?');
 }
 
 TEST(Transport, IncompleteBinaryPostReportsEofAndReleasesOwners) {
