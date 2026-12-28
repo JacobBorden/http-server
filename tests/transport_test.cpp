@@ -13,6 +13,7 @@
 
 #ifdef TEST_LOOPBACK_TRANSPORT
 #include <system_error>
+#include <utility>
 #include <tcp/loopback.h>
 #else
 #include "server.h"
@@ -50,10 +51,16 @@ extern "C" int __wrap_bind(int fd, const sockaddr* address, socklen_t size) {
 }
 
 static int acceptedFd = -1;
+static int nextAcceptError = 0;
 static int listenerCloses = 0;
 static int acceptedCloses = 0;
 extern "C" int __real_accept4(int, sockaddr*, socklen_t*, int);
 extern "C" int __wrap_accept4(int fd, sockaddr* address, socklen_t* size, int flags) {
+    // Fail before touching the kernel queue. Only the next attempt is affected.
+    if (fd == listenerFd && nextAcceptError != 0) {
+        errno = std::exchange(nextAcceptError, 0);
+        return -1;
+    }
     const int result = __real_accept4(fd, address, size, flags);
     if (fd == listenerFd && result >= 0)
         acceptedFd = result;
@@ -121,6 +128,7 @@ struct CloseAudit {
         listenerCloses = acceptedCloses = 0;
     }
     ~CloseAudit() {
+        nextAcceptError = 0;
         if (connectFd >= 0)
             EXPECT_EQ(connectCloses, 1);
         if (listenerFd >= 0)
@@ -278,6 +286,57 @@ void connectPeer(const SocketFd& peer, int port) {
     address.sin_port = htons(port);
     ASSERT_GE(peer.fd, 0);
     ASSERT_EQ(::connect(peer.fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
+}
+
+TEST(Transport, QueuedBinaryPostSurvivesAcceptFailureAndInterrupt) {
+    using namespace Networking::tcp;
+    CloseAudit audit;
+    auto listener = Listener::listen(0);
+    ASSERT_EQ(listener.status, Status::complete) << listener.error.message();
+    ASSERT_GE(listenerFd, 0);
+    const int port = listener.owner.port();
+    SocketFd peer;
+    ASSERT_NO_FATAL_FAILURE(connectPeer(peer, port));
+    const std::string body("a\0\xff", 3);
+    const std::string request = "POST / HTTP/1.1\r\nContent-Length: 3\r\n\r\n" + body;
+    ASSERT_EQ(::send(peer.fd, request.data(), request.size(), MSG_NOSIGNAL), request.size());
+    ASSERT_EQ(::shutdown(peer.fd, SHUT_WR), 0);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    {
+        nextAcceptError = EMFILE;
+        auto failed = listener.owner.accept(deadline);
+        ASSERT_EQ(nextAcceptError, 0);
+        ASSERT_EQ(failed.status, Status::error);
+        EXPECT_EQ(failed.error, std::make_error_code(std::errc::too_many_files_open));
+        EXPECT_FALSE(failed.owner.is_open());
+        EXPECT_EQ(acceptedFd, -1);
+    }
+    ASSERT_TRUE(listener.owner.is_open());
+    ASSERT_EQ(listener.owner.port(), port);
+    ASSERT_EQ(listenerCloses, 0);
+
+    // The caller retries EMFILE. The library must handle EINTR within that retry.
+    nextAcceptError = EINTR;
+    auto client = listener.owner.accept(deadline);
+    ASSERT_EQ(nextAcceptError, 0);
+    ASSERT_EQ(client.status, Status::complete) << client.error.message();
+    ASSERT_GE(acceptedFd, 0);
+    std::string received(request.size(), '\0');
+    const auto read = client.owner.receive_exact(std::as_writable_bytes(std::span(received)), deadline);
+    ASSERT_EQ(read.status, Status::complete);
+    ASSERT_EQ(read.bytes, request.size());
+    ASSERT_EQ(received, request);
+
+    const std::string expected =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 3\r\n\r\n" + body;
+    const auto response = HTTP::GenerateResponse(HTTP::ParseHttpRequest(received));
+    ASSERT_EQ(response, expected);
+    const auto sent = client.owner.send_all(std::as_bytes(std::span(response)), deadline);
+    ASSERT_EQ(sent.status, Status::complete);
+    ASSERT_EQ(sent.bytes, expected.size());
+    client.owner.close();
+    expectWireThroughEof(peer.fd, expected);
 }
 
 TEST(Transport, RefusedConnectClosesOnceAndRetriesBinaryPost) {
