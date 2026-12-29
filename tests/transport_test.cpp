@@ -394,6 +394,61 @@ TEST(Transport, RefusedConnectClosesOnceAndRetriesBinaryPost) {
     EXPECT_EQ(wire, expected + '?');
 }
 
+TEST(Transport, ResetPreservesPartialBinaryRequestAndResponseBodies) {
+    using namespace Networking::tcp;
+    for (bool request : {true, false}) {
+        SCOPED_TRACE(request ? "POST" : "response");
+        CloseAudit audit;
+        auto listener = Listener::listen(0);
+        ASSERT_EQ(listener.status, Status::complete) << listener.error.message();
+        ASSERT_GE(listenerFd, 0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        auto peer = Socket::connect(listener.owner.port(), deadline);
+        ASSERT_EQ(peer.status, Status::complete) << peer.error.message();
+        ASSERT_GE(connectFd, 0);
+        auto client = listener.owner.accept(deadline);
+        ASSERT_EQ(client.status, Status::complete) << client.error.message();
+        ASSERT_GE(acceptedFd, 0);
+
+        auto& sender = request ? peer.owner : client.owner;
+        auto& receiver = request ? client.owner : peer.owner;
+        const int senderFd = request ? connectFd : acceptedFd;
+        const int receiverFd = request ? acceptedFd : connectFd;
+        const linger reset{1, 0};
+        ASSERT_EQ(::setsockopt(senderFd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)), 0);
+
+        const std::string header = request ? "POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\n"
+                                           : "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n";
+        const std::string prefix("a\0\xff", 3);
+        const auto wire = header + prefix;
+        const auto sent = sender.send_all(std::as_bytes(std::span(wire)), deadline);
+        ASSERT_EQ(sent.status, Status::complete);
+        ASSERT_EQ(sent.bytes, wire.size());
+
+        // Consume only the header. The body prefix stays queued ahead of the reset.
+        std::string received(header.size(), '\0');
+        const auto head = receiver.receive_exact(std::as_writable_bytes(std::span(received)), deadline);
+        ASSERT_EQ(head.status, Status::complete);
+        ASSERT_EQ(received, header);
+        sender.close();
+        expectClosed(senderFd);
+
+        std::string body(4, '?');
+        const auto read = receiver.receive_exact(std::as_writable_bytes(std::span(body)), deadline);
+        EXPECT_EQ(read.status, Status::error);
+        EXPECT_EQ(read.error, std::make_error_code(std::errc::connection_reset));
+        EXPECT_EQ(read.bytes, prefix.size());
+        EXPECT_EQ(body, prefix + '?');
+        ASSERT_TRUE(receiver.is_open());
+        ASSERT_GE(::fcntl(receiverFd, F_GETFD), 0);
+        const auto retry = receiver.send_all(std::as_bytes(std::span(prefix)), deadline);
+        EXPECT_EQ(retry.status, Status::error);
+        EXPECT_EQ(retry.error, std::make_error_code(std::errc::broken_pipe));
+        EXPECT_EQ(retry.bytes, 0);
+        EXPECT_TRUE(receiver.is_open());
+    }
+}
+
 TEST(Transport, IncompleteBinaryPostReportsEofAndReleasesOwners) {
     using namespace Networking::tcp;
     CloseAudit audit;
