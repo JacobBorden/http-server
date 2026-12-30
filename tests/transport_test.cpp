@@ -40,6 +40,36 @@ extern "C" int __wrap_connect(int fd, const sockaddr* address, socklen_t size) {
     return __real_connect(fd, address, size);
 }
 
+// Let the peer reset a real, backpressured transfer without a timing race.
+// Count local kernel acceptance independently of what the peer reads.
+struct SendReset {
+    int fd;
+    Networking::tcp::Socket& receiver;
+    Networking::tcp::Deadline deadline;
+    std::size_t accepted = 0;
+    std::string prefix = std::string(257, '?');
+    Networking::tcp::Transfer read{};
+    static inline SendReset* active = nullptr;
+    ~SendReset() { active = nullptr; }
+};
+
+extern "C" ssize_t __real_send(int, const void*, size_t, int);
+extern "C" ssize_t __wrap_send(int fd, const void* data, size_t size, int flags) {
+    const auto count = __real_send(fd, data, size, flags);
+    auto* reset = SendReset::active;
+    if (reset && reset->fd == fd) {
+        if (count > 0) {
+            reset->accepted += static_cast<std::size_t>(count);
+        } else if (count < 0 && errno == EAGAIN && reset->receiver.is_open()) {
+            reset->read = reset->receiver.receive_exact(
+                std::as_writable_bytes(std::span(reset->prefix)), reset->deadline);
+            reset->receiver.close();
+            errno = EAGAIN; // Preserve the actual send result across peer operations.
+        }
+    }
+    return count;
+}
+
 static int failedBindFd = -1;
 static int failedBindCloses = 0;
 extern "C" int __real_bind(int, const sockaddr*, socklen_t);
@@ -446,6 +476,64 @@ TEST(Transport, ResetPreservesPartialBinaryRequestAndResponseBodies) {
         EXPECT_EQ(retry.error, std::make_error_code(std::errc::broken_pipe));
         EXPECT_EQ(retry.bytes, 0);
         EXPECT_TRUE(receiver.is_open());
+    }
+}
+
+TEST(Transport, ResetDuringBinaryPostAndResponseCountsLocallyAcceptedBytes) {
+    using namespace Networking::tcp;
+    std::string body(1024 * 1024, 'x');
+    body[0] = '\0';
+    body[1] = '\xff';
+    const auto post = "POST / HTTP/1.1\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+    const auto response = HTTP::GenerateResponse(HTTP::ParseHttpRequest(post));
+    ASSERT_EQ(response, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 1048576\r\n\r\n" + body);
+
+    for (bool request : {true, false}) {
+        SCOPED_TRACE(request ? "POST" : "response");
+        CloseAudit audit;
+        auto listener = Listener::listen(0);
+        ASSERT_EQ(listener.status, Status::complete) << listener.error.message();
+        ASSERT_GE(listenerFd, 0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        auto peer = Socket::connect(listener.owner.port(), deadline);
+        ASSERT_EQ(peer.status, Status::complete) << peer.error.message();
+        ASSERT_GE(connectFd, 0);
+        auto client = listener.owner.accept(deadline);
+        ASSERT_EQ(client.status, Status::complete) << client.error.message();
+        ASSERT_GE(acceptedFd, 0);
+
+        auto& sender = request ? peer.owner : client.owner;
+        auto& receiver = request ? client.owner : peer.owner;
+        const int senderFd = request ? connectFd : acceptedFd;
+        const int receiverFd = request ? acceptedFd : connectFd;
+        const int cap = 32 * 1024;
+        ASSERT_EQ(::setsockopt(senderFd, SOL_SOCKET, SO_SNDBUF, &cap, sizeof(cap)), 0);
+        ASSERT_EQ(::setsockopt(receiverFd, SOL_SOCKET, SO_RCVBUF, &cap, sizeof(cap)), 0);
+        const linger reset{1, 0};
+        ASSERT_EQ(::setsockopt(receiverFd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)), 0);
+
+        const auto& wire = request ? post : response;
+        SendReset probe{senderFd, receiver, deadline};
+        SendReset::active = &probe;
+        const auto sent = sender.send_all(std::as_bytes(std::span(wire)), deadline);
+        SendReset::active = nullptr;
+        ASSERT_FALSE(receiver.is_open());
+        expectClosed(receiverFd);
+        ASSERT_EQ(probe.read.status, Status::complete);
+        ASSERT_EQ(probe.read.bytes, probe.prefix.size());
+        EXPECT_EQ(probe.prefix, wire.substr(0, probe.prefix.size()));
+        EXPECT_GT(probe.accepted, probe.prefix.size());
+        EXPECT_LT(probe.accepted, wire.size());
+        EXPECT_EQ(sent.bytes, probe.accepted);
+        EXPECT_EQ(sent.status, Status::error);
+        EXPECT_EQ(sent.error, std::make_error_code(std::errc::connection_reset));
+        ASSERT_TRUE(sender.is_open());
+        ASSERT_GE(::fcntl(senderFd, F_GETFD), 0);
+        const auto retry = sender.send_all(std::as_bytes(std::span(probe.prefix)), deadline);
+        EXPECT_EQ(retry.status, Status::error);
+        EXPECT_EQ(retry.error, std::make_error_code(std::errc::broken_pipe));
+        EXPECT_EQ(retry.bytes, 0);
+        EXPECT_TRUE(sender.is_open());
     }
 }
 
