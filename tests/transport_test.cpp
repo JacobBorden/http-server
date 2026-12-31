@@ -537,6 +537,67 @@ TEST(Transport, ResetDuringBinaryPostAndResponseCountsLocallyAcceptedBytes) {
     }
 }
 
+TEST(Transport, HalfClosedBinaryPostStillReceivesCompleteEcho) {
+    using namespace Networking::tcp;
+    CloseAudit audit;
+    auto listener = Listener::listen(0);
+    ASSERT_EQ(listener.status, Status::complete) << listener.error.message();
+    ASSERT_GE(listenerFd, 0);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    auto peer = Socket::connect(listener.owner.port(), deadline);
+    ASSERT_EQ(peer.status, Status::complete) << peer.error.message();
+    ASSERT_GE(connectFd, 0);
+    auto server = listener.owner.accept(deadline);
+    ASSERT_EQ(server.status, Status::complete) << server.error.message();
+    ASSERT_GE(acceptedFd, 0);
+
+    const auto transfer = [&](Socket& sender, int fd, Socket& receiver,
+                              const std::string& wire, std::string& received) {
+        SCOPED_TRACE(fd == connectFd ? "POST" : "response");
+        const auto bytes = std::as_bytes(std::span(wire));
+        const auto sent = sender.send_all(bytes, deadline);
+        ASSERT_EQ(sent.status, Status::complete);
+        ASSERT_EQ(sent.bytes, wire.size());
+        ASSERT_EQ(::shutdown(fd, SHUT_WR), 0);
+
+        // Ask for one extra byte so the same call observes both data and FIN.
+        received.assign(wire.size() + 1, '?');
+        auto buffer = std::as_writable_bytes(std::span(received));
+        const auto read = receiver.receive_exact(buffer, deadline);
+        ASSERT_EQ(read.status, Status::eof);
+        EXPECT_FALSE(read.error);
+        ASSERT_EQ(read.bytes, wire.size());
+        ASSERT_EQ(received, wire + '?');
+        const auto again = receiver.receive_some(buffer.last(1), deadline);
+        EXPECT_EQ(again.status, Status::eof);
+        EXPECT_FALSE(again.error);
+        EXPECT_EQ(again.bytes, 0);
+        EXPECT_EQ(received.back(), '?');
+        received.resize(read.bytes);
+
+        const auto retry = sender.send_all(bytes, deadline);
+        EXPECT_EQ(retry.status, Status::error);
+        EXPECT_EQ(retry.error, std::make_error_code(std::errc::broken_pipe));
+        EXPECT_EQ(retry.bytes, 0);
+        EXPECT_TRUE(sender.is_open());
+        EXPECT_TRUE(receiver.is_open());
+        EXPECT_GE(::fcntl(connectFd, F_GETFD), 0);
+        EXPECT_GE(::fcntl(acceptedFd, F_GETFD), 0);
+    };
+
+    std::string body(1024, 'x');
+    body.front() = '\0';
+    body.back() = '\xff';
+    const auto post = "POST / HTTP/1.1\r\nContent-Length: 1024\r\n\r\n" + body;
+    std::string request;
+    ASSERT_NO_FATAL_FAILURE(transfer(peer.owner, connectFd, server.owner, post, request));
+
+    const auto response = HTTP::GenerateResponse(HTTP::ParseHttpRequest(request));
+    ASSERT_EQ(response, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 1024\r\n\r\n" + body);
+    std::string echo;
+    ASSERT_NO_FATAL_FAILURE(transfer(server.owner, acceptedFd, peer.owner, response, echo));
+}
+
 TEST(Transport, IncompleteBinaryPostReportsEofAndReleasesOwners) {
     using namespace Networking::tcp;
     CloseAudit audit;
