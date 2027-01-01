@@ -4,7 +4,7 @@ set -euo pipefail
 config=${1:?expected Debug or Release}
 mkdir -- "${2:?expected a new build directory}"
 root=$(realpath -- "$2")
-pin=cc3f0b892ae424079bd38e5bd635ea9c33cf4eb7
+pin=e914b613019f4df9f08094540a6a35a4187b60b3
 src="$root/producer/src"
 build="$root/producer/build"
 prefix="$root/relocated install"

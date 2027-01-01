@@ -20,7 +20,7 @@ if(NOT HTTP_SERVER_TRANSPORT_TEST STREQUAL "")
   if(NOT HTTP_SERVER_TRANSPORT_TEST STREQUAL "legacy")
     target_link_options(transport_test PRIVATE
       "LINKER:--wrap=bind" "LINKER:--wrap=connect" "LINKER:--wrap=accept4" "LINKER:--wrap=close"
-      "LINKER:--wrap=send")
+      "LINKER:--wrap=send" "LINKER:--wrap=ppoll")
   endif()
   gtest_discover_tests(transport_test
     TEST_PREFIX "${HTTP_SERVER_TRANSPORT_TEST}."

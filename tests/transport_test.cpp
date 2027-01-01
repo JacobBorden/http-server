@@ -12,6 +12,8 @@
 #include <string>
 
 #ifdef TEST_LOOPBACK_TRANSPORT
+#include <poll.h>
+#include <stop_token>
 #include <system_error>
 #include <utility>
 #include <tcp/loopback.h>
@@ -68,6 +70,35 @@ extern "C" ssize_t __wrap_send(int fd, const void* data, size_t size, int flags)
         }
     }
     return count;
+}
+
+// The serial fixture supplies the missing bytes after an idle poll, then
+// requests stop only when the kernel reports those bytes readable.
+struct CancelOnReadable {
+    int fd;
+    Networking::tcp::Socket& sender;
+    std::span<const std::byte> suffix;
+    Networking::tcp::Deadline deadline;
+    std::stop_source stop;
+    Networking::tcp::Transfer sent{};
+    bool attempted = false;
+    static inline CancelOnReadable* active = nullptr;
+    ~CancelOnReadable() { active = nullptr; }
+};
+
+extern "C" int __real_ppoll(pollfd*, nfds_t, const timespec*, const sigset_t*);
+extern "C" int __wrap_ppoll(pollfd* fds, nfds_t count, const timespec* timeout, const sigset_t* mask) {
+    const int result = __real_ppoll(fds, count, timeout, mask);
+    auto* probe = CancelOnReadable::active;
+    if (probe && count == 1 && fds[0].fd == probe->fd && (fds[0].events & POLLIN)) {
+        if (!probe->attempted && result == 0) {
+            probe->attempted = true;
+            probe->sent = probe->sender.send_all(probe->suffix, probe->deadline);
+        } else if (probe->attempted && result > 0 && (fds[0].revents & POLLIN)) {
+            probe->stop.request_stop();
+        }
+    }
+    return result;
 }
 
 static int failedBindFd = -1;
@@ -596,6 +627,69 @@ TEST(Transport, HalfClosedBinaryPostStillReceivesCompleteEcho) {
     ASSERT_EQ(response, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 1024\r\n\r\n" + body);
     std::string echo;
     ASSERT_NO_FATAL_FAILURE(transfer(server.owner, acceptedFd, peer.owner, response, echo));
+}
+
+TEST(Transport, CancelOnReadablePreservesBinaryPostAndEchoForRetry) {
+    using namespace Networking::tcp;
+    CloseAudit audit;
+    auto listener = Listener::listen(0);
+    ASSERT_EQ(listener.status, Status::complete);
+    ASSERT_GE(listenerFd, 0);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    auto peer = Socket::connect(listener.owner.port(), deadline);
+    ASSERT_EQ(peer.status, Status::complete);
+    ASSERT_GE(connectFd, 0);
+    auto server = listener.owner.accept(deadline);
+    ASSERT_EQ(server.status, Status::complete);
+    ASSERT_GE(acceptedFd, 0);
+
+    const auto transfer = [&](Socket& sender, int senderFd, Socket& receiver, int receiverFd,
+                              const std::string& wire, std::string& received) {
+        SCOPED_TRACE(senderFd == connectFd ? "POST" : "response");
+        const auto bytes = std::as_bytes(std::span(wire));
+        const auto split = wire.size() - 3;
+        const auto sent = sender.send_all(bytes.first(split), deadline);
+        ASSERT_EQ(sent.status, Status::complete);
+        ASSERT_EQ(sent.bytes, split);
+
+        received.assign(wire.size(), '?');
+        auto buffer = std::as_writable_bytes(std::span(received));
+        {
+            CancelOnReadable probe{receiverFd, sender, bytes.subspan(split), deadline};
+            CancelOnReadable::active = &probe;
+            const auto read = receiver.receive_exact(buffer, deadline, probe.stop.get_token());
+            ASSERT_TRUE(probe.attempted);
+            ASSERT_EQ(probe.sent.status, Status::complete);
+            ASSERT_EQ(probe.sent.bytes, 3);
+            ASSERT_TRUE(probe.stop.stop_requested());
+            ASSERT_EQ(read.status, Status::cancelled);
+            EXPECT_FALSE(read.error);
+            ASSERT_EQ(read.bytes, split);
+            ASSERT_EQ(received, wire.substr(0, split) + "???");
+        }
+        ASSERT_TRUE(receiver.is_open());
+        ASSERT_GE(::fcntl(receiverFd, F_GETFD), 0);
+        ASSERT_EQ(::shutdown(senderFd, SHUT_WR), 0);
+        const auto retry = receiver.receive_exact(buffer.subspan(split), deadline);
+        ASSERT_EQ(retry.status, Status::complete);
+        EXPECT_FALSE(retry.error);
+        ASSERT_EQ(retry.bytes, 3);
+        ASSERT_EQ(received, wire);
+        const auto end = receiver.receive_some(buffer, deadline);
+        ASSERT_EQ(end.status, Status::eof);
+        EXPECT_FALSE(end.error);
+        EXPECT_EQ(end.bytes, 0);
+        EXPECT_EQ(received, wire);
+    };
+
+    const std::string body("a\0\xff" "b\0\xfe", 6);
+    const auto post = "POST / HTTP/1.1\r\nContent-Length: 6\r\n\r\n" + body;
+    std::string request;
+    ASSERT_NO_FATAL_FAILURE(transfer(peer.owner, connectFd, server.owner, acceptedFd, post, request));
+    const auto response = HTTP::GenerateResponse(HTTP::ParseHttpRequest(request));
+    ASSERT_EQ(response, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 6\r\n\r\n" + body);
+    std::string echo;
+    ASSERT_NO_FATAL_FAILURE(transfer(server.owner, acceptedFd, peer.owner, connectFd, response, echo));
 }
 
 TEST(Transport, IncompleteBinaryPostReportsEofAndReleasesOwners) {

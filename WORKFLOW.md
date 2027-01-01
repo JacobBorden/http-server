@@ -34,7 +34,7 @@ bash tests/check-installed-loopback.sh Debug build/Debug-installed
 
 All three modes require Git pin verification. An empty setting (the default) keeps the original dependency and skips the socket fixture. The `loopback` setting selects the candidate checkout for that build only. Only the test executable calls its new TCP API. The server executable still uses the legacy API.
 
-The script fetches NetworkingLibrary `cc3f0b892ae424079bd38e5bd635ea9c33cf4eb7` by commit, verifies HEAD and installs its loopback package in a new directory. It moves the install to a path containing a space and moves the original producer tree away. The `installed` build finds `NetworkingLibrary::loopback` only under that prefix and links it to the same fixture. The HTTP server still builds against `928837c`. The package exports no revision metadata, so use the script for reproducible pin evidence. To repeat the previous installed comparison, rebuild with the script pin set to `78404a852ecdb1b64d96fcf877cb695b9cb7430b` in a fresh directory.
+The script fetches NetworkingLibrary `e914b613019f4df9f08094540a6a35a4187b60b3` by commit, verifies HEAD and installs its loopback package in a new directory. It moves the install to a path containing a space and moves the original producer tree away. The `installed` build finds `NetworkingLibrary::loopback` only under that prefix and links it to the same fixture. The HTTP server still builds against `928837c`. The package exports no revision metadata, so use the script for reproducible pin evidence. To repeat the previous installed comparison, rebuild with the script pin set to `cc3f0b892ae424079bd38e5bd635ea9c33cf4eb7` in a fresh directory.
 
 Each restart test sends a three-byte POST body (`61 00 ff`) to an ephemeral IPv4 loopback port. It passes the received byte count to the HTTP parser, checks the complete echo in memory and compares the wire bytes through EOF. The peer either half-closes immediately after sending or keeps its write side open until it reads EOF from the server. After closing the connection and listener, each test checks immediate reuse of the same port. CTest gives each close order its own 15-second timeout.
 
@@ -42,7 +42,7 @@ Each restart test sends a three-byte POST body (`61 00 ff`) to an ephemeral IPv4
 | --- | --- | --- |
 | `legacy` at `928837c` | Both exchanges deliver only `61` despite a declared length of three. | Only `61` arrives. A direct bind on the same address must fail with `EADDRINUSE`. |
 | `loopback` at `e11d6c4` | Both exchanges deliver all three bytes. | Both exchanges deliver all three bytes. |
-| `installed` from `cc3f0b8` | Both exchanges deliver all three bytes. | Both exchanges deliver all three bytes. |
+| `installed` from `e914b61` | Both exchanges deliver all three bytes. | Both exchanges deliver all three bytes. |
 
 The legacy checks characterize known failures. After a server-first close the test verifies that the legacy connection and listener descriptors are closed, then uses the same bind settings directly because the legacy constructor retries and can exit. This check establishes no recovery time. The candidate uses its own listener for both exchanges.
 
@@ -62,9 +62,11 @@ The partial-send test uses a POST with a 1 MiB binary body and its generated res
 
 The half-close test sends a 1,024-byte binary POST body and shuts down only the client's write side. The server reads through EOF, then parses the received bytes and returns the complete echo over the same connection. The server also shuts down its write side. In each direction the first read must report the exact message length with EOF, a second read must report zero bytes with EOF and neither may overwrite the guard byte. A further write must return zero bytes with `EPIPE`. Both sockets stay open until destruction. The fixture checks one close per descriptor and shares a three-second deadline across the exchange.
 
+The cancellation test splits a six-byte binary body after `61 00 ff` in both a POST and its HTTP echo. After an idle `ppoll`, the fixture sends `62 00 fe` and requests stop on the next real readable wake, before the library retries the read. `receive_exact` must report cancellation with the headers and first three bytes intact and the rest untouched. A retry on the same socket must recover the suffix exactly once, followed by EOF. The test checks one close per descriptor. It runs serially under one three-second deadline and does not measure cross-thread wake latency.
+
 An incomplete POST declares three body bytes and sends only two (61 00) before the peer half-closes. Both loopback candidates must report EOF with the exact partial count, preserve all received bytes and leave the missing byte untouched. The socket and listener stay open until scope exit. Their destructors must close both descriptors exactly once. The peer must see EOF without a response. This test stops before parsing.
 
-This fixture bypasses the production connection handler and uses a known request size. Cancellation of blocked operations, general HTTP framing, cleanup on other failure paths and production migration require separate validation.
+This fixture bypasses the production connection handler and uses a known request size. Cross-thread cancellation, general HTTP framing, cleanup on other failure paths and production migration require separate validation.
 
 ## Scheduled maintenance
 
